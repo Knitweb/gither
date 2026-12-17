@@ -3,12 +3,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+try:  # mcp>=2 renamed FastMCP to MCPServer with the same constructor, tool() and run()
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:  # mcp<2
+    from mcp.server.fastmcp import FastMCP
 
 from .retrieval import load_index, pattern_bundle, search, verify_bundle
 
 
 def create_mcp(index_path: Path) -> FastMCP:
+    """Create an MCP server whose tools reload and verify the index at ``index_path`` on every call."""
     server = FastMCP(
         "gither",
         instructions="Search verified Gither CodeAtoms. Vector-like candidates are never facts; cite bundle and index root.",

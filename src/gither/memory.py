@@ -18,6 +18,7 @@ from .receipts import Receipt
 
 @dataclass(frozen=True)
 class MemoryRecord:
+    """A typed, canonically encodable record addressed by the CIDv1 of ``to_record()``."""
     kind: str
     body: dict[str, Any]
 
@@ -27,16 +28,23 @@ class MemoryRecord:
         canonical.encode(self.to_record())
 
     def to_record(self) -> dict[str, Any]:
+        """Return the canonical record that is encoded and addressed."""
         return {"body": self.body, "kind": self.kind, "schema": "gither.memory-record.v1"}
 
     @property
     def cid(self) -> str:
+        """CIDv1 (dag-cbor, sha2-256) of the canonical record."""
         return canonical.cid(self.to_record())
 
 
 class ObjectStore(Protocol):
-    def put(self, record: MemoryRecord) -> str: ...
-    def get(self, cid: str) -> MemoryRecord | None: ...
+    """A content-addressed store of memory records."""
+
+    def put(self, record: MemoryRecord) -> str:
+        """Store a record and return its CID."""
+
+    def get(self, cid: str) -> MemoryRecord | None:
+        """Return the record stored under ``cid``, or None."""
 
 
 class LocalCas:
@@ -49,6 +57,7 @@ class LocalCas:
         return self.root / cid[:3] / f"{cid}.cbor"
 
     def put(self, record: MemoryRecord) -> str:
+        """Write the record's canonical bytes atomically under its CID; refuse a colliding object."""
         path = self._path(record.cid)
         path.parent.mkdir(parents=True, exist_ok=True)
         data = canonical.encode(record.to_record())
@@ -61,6 +70,7 @@ class LocalCas:
         return record.cid
 
     def get(self, cid: str) -> MemoryRecord | None:
+        """Load a record by CID, checking that the stored bytes still hash to it; None if absent."""
         path = self._path(cid)
         if not path.exists():
             return None
@@ -87,6 +97,7 @@ class BinaryCas:
         return self.root / digest[7:10] / digest[7:]
 
     def put(self, payload: bytes) -> str:
+        """Store payload bytes under their sha256 digest and return the digest."""
         if not isinstance(payload, bytes):
             raise TypeError("binary payload must be bytes")
         digest = "sha256:" + hashlib.sha256(payload).hexdigest()
@@ -101,6 +112,7 @@ class BinaryCas:
         return digest
 
     def get(self, digest: str) -> bytes | None:
+        """Return the payload for ``digest`` after re-checking its hash, or None if absent."""
         path = self._path(digest)
         if not path.exists():
             return None
@@ -124,10 +136,12 @@ class PostgresMetadataStore:
         return psycopg.connect(self.dsn)
 
     def ensure_schema(self) -> None:
+        """Create the record table if it does not exist."""
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("CREATE TABLE IF NOT EXISTS gither_memory_record (cid TEXT PRIMARY KEY, kind TEXT NOT NULL, cbor BYTEA NOT NULL)")
 
     def put(self, record: MemoryRecord) -> str:
+        """Insert the record's canonical bytes keyed by CID (idempotent) and return the CID."""
         self.ensure_schema()
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("INSERT INTO gither_memory_record (cid, kind, cbor) VALUES (%s, %s, %s) ON CONFLICT (cid) DO NOTHING", (record.cid, record.kind, canonical.encode(record.to_record())))
@@ -141,6 +155,7 @@ class KuzuGraphStore:
         self.directory = directory
 
     def put_relation(self, source: str, relation: str, target: str, authority: str) -> None:
+        """Record a typed edge between two CIDs; authority must be hard, curated or learned."""
         if authority not in {"hard", "curated", "learned"}:
             raise ValueError("unknown graph authority")
         try:
@@ -162,6 +177,7 @@ class QdrantVectorStore:
         self.url, self.collection = url, collection
 
     def upsert(self, record: MemoryRecord, vector: list[float]) -> str:
+        """Store a candidate-recall vector for the record under a CID-derived point id."""
         if not vector or not all(isinstance(item, float) for item in vector):
             raise ValueError("vector must contain finite Python floats")
         try:
@@ -179,6 +195,7 @@ class PulseReceiptAnchor:
     """Validates signed Gither receipts before a Pulse feed publisher anchors them."""
 
     def publishable(self, receipt: Receipt, expected_root: str) -> dict[str, Any]:
+        """Return the Pulse anchor payload for a valid receipt bound to ``expected_root``."""
         if not receipt.verifies():
             raise ValueError("receipt signature is invalid")
         if receipt.index_root != expected_root:

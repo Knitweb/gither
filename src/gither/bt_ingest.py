@@ -119,16 +119,19 @@ def verified_bt_artifact(manifest: dict[str, Any], payload: bytes, *, payload_ca
 
 @dataclass(frozen=True)
 class BtImportResult:
+    """A verified BT record, its CAS address and, for artifacts, the payload digest."""
     record: MemoryRecord
     stored_cid: str
     payload_cid: str | None = None
 
 
 def import_bt_message(message: dict[str, Any], *, cas: LocalCas) -> BtImportResult:
+    """Verify a BT message and store the resulting record in the local CAS."""
     record = verified_bt_message(message)
     return BtImportResult(record, cas.put(record))
 
 
 def import_bt_artifact(manifest: dict[str, Any], payload: bytes, *, cas: LocalCas, payload_cas: BinaryCas) -> BtImportResult:
+    """Verify a BT artifact manifest against its payload, then store payload and record."""
     record = verified_bt_artifact(manifest, payload, payload_cas=payload_cas)
     return BtImportResult(record, cas.put(record), record.body["payload_cid"])

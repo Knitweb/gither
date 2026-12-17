@@ -10,6 +10,7 @@ from .receipts import verify_record
 
 @dataclass(frozen=True)
 class Session:
+    """An authenticated console session for one Pulse public key, valid until ``expires_at``."""
     token: str
     actor_pub: str
     expires_at: int
@@ -24,6 +25,7 @@ class ChallengeAuth:
         self._sessions: dict[str, Session] = {}
 
     def issue(self, actor_pub: str, *, now: int | None = None) -> dict:
+        """Create a single-use signing challenge for ``actor_pub`` that expires after ``ttl_seconds``."""
         current = int(time.time()) if now is None else now
         nonce = secrets.token_urlsafe(24)
         record = {
@@ -34,6 +36,7 @@ class ChallengeAuth:
         return record
 
     def verify(self, *, actor_pub: str, nonce: str, signature: str, now: int | None = None) -> Session | None:
+        """Consume a challenge; open a session only if ``signature`` is the actor's valid signature over it."""
         current = int(time.time()) if now is None else now
         record = self._challenges.pop(nonce, None)
         if record is None or record["actor"] != actor_pub or current >= record["expires_at"]:
@@ -45,6 +48,7 @@ class ChallengeAuth:
         return session
 
     def actor(self, token: str | None, *, now: int | None = None) -> str | None:
+        """Return the public key behind an unexpired session token, or None."""
         current = int(time.time()) if now is None else now
         session = self._sessions.get(token or "")
         if session is None or current >= session.expires_at:

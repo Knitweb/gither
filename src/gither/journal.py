@@ -8,10 +8,13 @@ from .receipts import Receipt
 
 
 class ReceiptJournal:
+    """Append-only JSONL file of signed receipts; unreadable or invalid lines are skipped on read."""
+
     def __init__(self, path: Path) -> None:
         self.path = path
 
     def append(self, receipt: Receipt) -> str:
+        """Append a receipt whose signature verifies and return its CID."""
         if not receipt.verifies():
             raise ValueError("refusing invalid receipt")
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -20,6 +23,7 @@ class ReceiptJournal:
         return receipt.cid
 
     def receipts(self, *, index_root: str | None = None) -> list[Receipt]:
+        """Return the verifying receipts, optionally only those bound to ``index_root``."""
         if not self.path.exists():
             return []
         output: list[Receipt] = []
