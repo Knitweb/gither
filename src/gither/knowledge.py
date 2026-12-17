@@ -52,6 +52,7 @@ class ImplementationAtom:
     normalizer: str = "python-ast-v1"
 
     def identity(self) -> dict[str, Any]:
+        """Return the fields hashed into ``implementation_id``: all but the id itself."""
         value = asdict(self)
         value.pop("implementation_id", None)
         return value
@@ -87,6 +88,7 @@ class CodeAtom:
     provenance: dict[str, Any] = field(default_factory=dict)
 
     def identity(self) -> dict[str, Any]:
+        """Return the fields hashed into ``atom_id``: all but the id and provenance."""
         value = asdict(self)
         value.pop("atom_id", None)
         value.pop("provenance", None)
@@ -120,6 +122,7 @@ class GraphEdge:
     confidence: float | None = None
 
     def identity(self) -> str:
+        """Return the edge id; evidence and confidence do not change it."""
         return canonical_hash({"source": self.source, "target": self.target,
                                "relation": self.relation, "authority": self.authority})
 

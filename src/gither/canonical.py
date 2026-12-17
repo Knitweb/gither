@@ -127,6 +127,7 @@ def _decode(buf: bytes, pos: int) -> tuple[Any, int]:
     pos += 1
 
     def read_len(minor: int, pos: int) -> tuple[int, int]:
+        """Read a head's argument, rejecting truncated and non-minimal encodings."""
         # Deterministic decoding (RFC 8949 §4.2): an argument MUST use the
         # shortest possible head. We reject non-minimal encodings so there is
         # exactly one byte-string per value and decode(encode(x)) round-trips

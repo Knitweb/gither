@@ -98,6 +98,7 @@ class DesignAtom:
             raise ValueError(f"unknown approval_state {self.approval_state!r}")
 
     def identity(self) -> dict[str, Any]:
+        """Return the fields hashed into ``atom_id``: all but the id and provenance."""
         value = asdict(self)
         value.pop("atom_id", None)
         value.pop("provenance", None)

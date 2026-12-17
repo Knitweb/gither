@@ -17,6 +17,7 @@ _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def load_index(path: Path) -> dict[str, Any]:
+    """Load an exported index and refuse it if any identity check fails."""
     index = json.loads(path.read_text(encoding="utf-8"))
     errors = verify_index(index)
     if errors:

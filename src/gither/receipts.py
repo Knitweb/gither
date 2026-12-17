@@ -16,6 +16,7 @@ __all__ = ["Receipt", "RECEIPT_KINDS", "public_from_private", "sign_record", "ve
 
 
 def public_from_private(private_key: str) -> str:
+    """Return the compressed secp256k1 public key (hex) for a hex private key."""
     key = ec.derive_private_key(int(private_key, 16), ec.SECP256K1())
     return key.public_key().public_bytes(
         serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint,
@@ -54,6 +55,7 @@ class Receipt:
     signature: str | None = None
 
     def signing_record(self) -> dict[str, Any]:
+        """Validate the receipt and return the canonical record that is signed and addressed."""
         if self.kind not in RECEIPT_KINDS:
             raise ValueError("unknown receipt kind")
         if not self.subject or not self.index_root or not self.actor_pub:
@@ -68,13 +70,16 @@ class Receipt:
 
     @property
     def cid(self) -> str:
+        """CIDv1 of the signing record; the signature is not part of it."""
         return canonical.cid(self.signing_record())
 
     def to_record(self) -> dict[str, Any]:
+        """Return the signing record plus the signature."""
         return {**self.signing_record(), "signature": self.signature}
 
     @classmethod
     def from_record(cls, record: dict[str, Any]) -> "Receipt":
+        """Parse a ``gither.<kind>-receipt.v1`` record back into a Receipt."""
         prefix = "gither."
         suffix = "-receipt.v1"
         kind_value = record.get("kind", "")
@@ -87,11 +92,13 @@ class Receipt:
         )
 
     def verifies(self) -> bool:
+        """Return whether the receipt carries a valid signature by ``actor_pub``."""
         return self.signature is not None and _verify(self.actor_pub, self.signing_record(), self.signature)
 
     @classmethod
     def issue(cls, private_key: str, *, kind: str, subject: str, index_root: str,
               occurred_at: int, evidence: tuple[str, ...] = (), payload: dict[str, Any] | None = None) -> "Receipt":
+        """Create a receipt signed with ``private_key``; the actor is the matching public key."""
         actor_pub = public_from_private(private_key)
         receipt = cls(kind, subject, index_root, actor_pub, occurred_at, evidence, payload or {})
         return cls(**{**asdict(receipt), "signature": _sign(private_key, receipt.signing_record())})
