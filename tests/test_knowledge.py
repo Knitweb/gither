@@ -159,3 +159,40 @@ def test_identical_redefinition_yields_one_atom(tmp_path: Path):
     index = index_python_repository(repo, repo_name="dup")
     assert [atom["symbol"] for atom in index["atoms"]].count("A.f") == 1
     assert verify_index(index) == []
+
+
+def test_conditional_definitions_are_symbols_of_their_scope(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "cond.py").write_text(
+        "try:\n    from fast import speed\nexcept ImportError:\n    def speed():\n        return 0\n\n"
+        "class Engine:\n    if True:\n        def start(self):\n            return 1\n    else:\n        def stop(self):\n            return 0\n\n"
+        "def outer():\n    def closure():\n        return 2\n    return closure\n",
+        encoding="utf-8")
+    index = index_python_repository(repo, repo_name="cond")
+    names = {atom["atom_id"]: atom["symbol"] or "<module>" for atom in index["atoms"]}
+    assert sorted(names.values()) == ["<module>", "Engine", "Engine.start", "Engine.stop", "outer", "speed"]
+    defines = {(names[edge["source"]], names[edge["target"]])
+               for edge in index["edges"] if edge["relation"] == "DEFINES"}
+    assert ("Engine", "Engine.start") in defines and ("Engine", "Engine.stop") in defines
+    assert ("<module>", "speed") in defines
+    assert verify_index(index) == []
+
+
+def test_redefined_class_keeps_defines_edge_to_identical_method(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "redef.py").write_text(
+        "class A:\n    def f(self):\n        return 1\n\n"
+        "class A:\n    def f(self):\n        return 1\n\n    def g(self):\n        return 2\n",
+        encoding="utf-8")
+    index = index_python_repository(repo, repo_name="redef")
+    class_ids = [atom["atom_id"] for atom in index["atoms"] if atom["symbol"] == "A"]
+    method_id = next(atom["atom_id"] for atom in index["atoms"] if atom["symbol"] == "A.f")
+    assert len(class_ids) == 2
+    for class_id in class_ids:
+        assert any(edge["relation"] == "DEFINES" and edge["source"] == class_id and edge["target"] == method_id
+                   for edge in index["edges"])
+    edge_ids = [edge["edge_id"] for edge in index["edges"]]
+    assert len(edge_ids) == len(set(edge_ids))
+    assert verify_index(index) == []
