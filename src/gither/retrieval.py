@@ -53,7 +53,9 @@ def search(index: dict[str, Any], query: str, *, limit: int = 10,
         # Symbols are much more precise than paths; use only integer weights so
         # ranking remains portable and does not enter canonical signed records.
         score = len(matched) * 10
-        if str(atom.get("symbol") or "").lower() in wanted:
+        symbol = str(atom.get("symbol") or "").lower()
+        # Methods are qualified (``Class.method``); a bare name match still counts.
+        if symbol in wanted or symbol.rsplit(".", 1)[-1] in wanted:
             score += 20
         if atom.get("build_status") == "passed":
             score += 5

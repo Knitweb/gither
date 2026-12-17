@@ -29,3 +29,18 @@ def test_web_serves_verified_search_and_bundle(tmp_path: Path):
         "actor_pub": public, "nonce": challenge["nonce"], "signature": sign_record(private, challenge),
     }).json()
     assert session["actor_pub"] == public
+
+
+def test_web_serves_method_atoms(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "shapes.py").write_text("class Circle:\n    def grow(self, factor):\n        return factor\n", encoding="utf-8")
+    index = index_python_repository(repo, repo_name="demo")
+    client = TestClient(create_app(write_index(index, tmp_path / "index")))
+    results = client.get("/v1/search", params={"q": "grow"}).json()["results"]
+    assert results[0]["atom"]["symbol"] == "Circle.grow"
+    atom_id = results[0]["atom"]["atom_id"]
+    bundle = client.get(f"/v1/bundles/{atom_id}").json()
+    assert {atom["symbol"] for atom in bundle["atoms"]} >= {"Circle", "Circle.grow"}
+    assert client.get(f"/v1/bundles/{atom_id}/verify").json()["valid"] is True
+    assert "Circle.grow" in client.get(f"/bundles/{atom_id}").text
