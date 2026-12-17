@@ -12,9 +12,10 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, Iterable, Iterator, Literal
 
 Authority = Literal["hard", "curated", "learned"]
+_Definition = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 
 __all__ = [
     "Authority", "CodeAtom", "ImplementationAtom", "GraphEdge", "ProofObligation",
@@ -176,13 +177,45 @@ def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return f"{node.name}({', '.join(names)})"
 
 
+def _definitions(body: list[ast.stmt], prefix: str = "",
+                 parent: ast.ClassDef | None = None) -> Iterator[tuple[str, ast.ClassDef | None, _Definition]]:
+    """Yield ``(qualified name, enclosing class, node)`` for every addressable symbol.
+
+    Module-level definitions keep their bare name, so their identities are the
+    same as before methods were indexed. Class bodies are walked recursively:
+    methods and nested classes become ``Class.method`` / ``Outer.Inner.method``.
+    Conditional blocks (``if``/``try``/``with``/``for``/``while``/``match``)
+    stay in the same scope, so definitions inside them are symbols too.
+    Function bodies are not walked; closures and local classes are details of
+    the enclosing function, not symbols of the module.
+    """
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            qualname = prefix + node.name
+            yield qualname, parent, node
+            if isinstance(node, ast.ClassDef):
+                yield from _definitions(node.body, qualname + ".", node)
+            continue
+        for field_name in ("body", "orelse", "finalbody"):
+            yield from _definitions(getattr(node, field_name, None) or [], prefix, parent)
+        for block in getattr(node, "handlers", None) or getattr(node, "cases", None) or []:
+            yield from _definitions(block.body, prefix, parent)
+
+
 def index_python_repository(repo: Path, *, repo_name: str | None = None,
                             license_name: str | None = None) -> dict[str, Any]:
-    """Index Python files into CodeAtoms and deterministic parser-derived edges."""
+    """Index Python files into CodeAtoms and deterministic parser-derived edges.
+
+    Every module, class, function, method and nested class gets exactly one atom.
+    ``DEFINES`` edges run from a module to its top-level symbols and from a class
+    to its methods and nested classes.
+    """
     repo = repo.resolve()
     repo_name = repo_name or repo.name
     atoms: list[CodeAtom] = []
     edges: list[GraphEdge] = []
+    seen: set[str] = set()
+    defined: set[tuple[str, str]] = set()
     files = sorted(path for path in repo.rglob("*.py") if ".git" not in path.parts and ".gither" not in path.parts)
     for path in files:
         rel = path.relative_to(repo).as_posix()
@@ -199,9 +232,8 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
         for imported in imports:
             imported_id = canonical_hash({"repo": repo_name, "external_module": imported})
             edges.append(GraphEdge(module.atom_id, imported_id, "IMPORTS", "hard", ("python-ast",)))
-        for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
+        class_ids: dict[int, str] = {}  # id(ClassDef node) -> atom id
+        for qualname, parent, node in _definitions(tree.body):
             kind = "class" if isinstance(node, ast.ClassDef) else "function"
             child_source = ast.get_source_segment(source, node) or ""
             child_tree = ast.Module(body=[node], type_ignores=[])
@@ -209,11 +241,19 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
             child = {"raw_source_hash": "sha256:" + hashlib.sha256(child_source.encode("utf-8")).hexdigest(),
                      "normalized_ast_hash": "sha256:" + hashlib.sha256(ast.dump(child_tree, include_attributes=False).encode("utf-8")).hexdigest(),
                      "repo": repo_name, "path": rel, "language": "python", "kind": kind,
-                     "symbol": node.name, "signature": _signature(node) if kind == "function" else None,
+                     "symbol": qualname, "signature": _signature(node) if kind == "function" else None,
                      "imports": child_imports, "calls": child_calls, "license": license_name}
             atom = _make_atom(provenance={"parser": "python-ast", "line": node.lineno}, **child)
+            if isinstance(node, ast.ClassDef):
+                class_ids[id(node)] = atom.atom_id
+            owner = module.atom_id if parent is None else class_ids[id(parent)]
+            if (owner, atom.atom_id) not in defined:
+                defined.add((owner, atom.atom_id))
+                edges.append(GraphEdge(owner, atom.atom_id, "DEFINES", "hard", ("python-ast",)))
+            if atom.atom_id in seen:
+                continue  # byte-identical redefinition: one symbol, one atom
+            seen.add(atom.atom_id)
             atoms.append(atom)
-            edges.append(GraphEdge(module.atom_id, atom.atom_id, "DEFINES", "hard", ("python-ast",)))
             for call in child_calls:
                 call_id = canonical_hash({"repo": repo_name, "symbol_reference": call})
                 edges.append(GraphEdge(atom.atom_id, call_id, "CALLS", "hard", ("python-ast",)))

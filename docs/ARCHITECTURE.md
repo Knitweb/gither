@@ -79,7 +79,9 @@ It is a bootstrap graph that can be loaded by Lens, Monitor, or the 3D Molgang g
 
 `gither index` adds a content-addressed CodeAtom graph beneath the workspace graph.
 The Python implementation is intentionally deterministic: module/function/class
-atoms carry raw-source and normalized-AST hashes, imports and calls. Parser-derived
+atoms carry raw-source and normalized-AST hashes, imports and calls. Methods and
+nested classes are atoms too, with qualified symbols (`Class.method`,
+`Outer.Inner.method`) and a `DEFINES` edge from their class. Parser-derived
 edges are `hard`; reviewed claims are `curated`; vector/LLM/clone candidates are
 `learned` and cannot silently become facts. The index root is a Merkle-style
 canonical hash over atom and edge identities. Source and graphs remain off-chain;
