@@ -3,13 +3,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
-from .retrieval import load_index, pattern_bundle, search, verify_bundle
+from .retrieval import DEFAULT_QUERY_DEPTH, MAX_QUERY_DEPTH, graph_query, load_index, pattern_bundle, search, verify_bundle
 from .auth import ChallengeAuth
 from .knowledge import verify_index
 from .journal import ReceiptJournal
@@ -34,6 +34,7 @@ def create_app(index_path: Path) -> FastAPI:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     _add_api_routes(app, index, auth, journal)
+    _add_graph_routes(app, index)
     _add_page_routes(app, index, templates, journal)
     return app
 
@@ -107,6 +108,20 @@ def _add_api_routes(app: FastAPI, index: _IndexLoader, auth: ChallengeAuth, jour
         if receipt.kind != "review" or receipt.actor_pub != actor or receipt.index_root != index()["root"]:
             raise HTTPException(status_code=403, detail="review actor or index root mismatch")
         return {"receipt_cid": journal.append(receipt)}
+
+
+def _add_graph_routes(app: FastAPI, index: _IndexLoader) -> None:
+    """Register the graph queries: find-references (callers/callees), dependents and ancestry."""
+
+    @app.get("/v1/atoms/{atom_id}/{query}")
+    def api_graph_query(atom_id: str, query: Literal["callers", "callees", "dependents", "ancestry"],
+                        depth: int = Query(default=DEFAULT_QUERY_DEPTH, ge=1, le=MAX_QUERY_DEPTH)) -> dict[str, Any]:
+        """Answer one graph query for one atom; 404 for an unknown atom, 422 outside the depth window."""
+        value = index()
+        try:
+            return graph_query(value, query, atom_id, depth=depth)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="unknown atom") from exc
 
 
 def _add_page_routes(app: FastAPI, index: _IndexLoader, templates: Jinja2Templates, journal: ReceiptJournal) -> None:

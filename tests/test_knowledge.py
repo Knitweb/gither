@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from gither.knowledge import (
-    canonical_hash, index_python_repository, index_repository, merge_indices, verify_index, write_index,
+    index_python_repository, index_repository, merge_indices, verify_index, write_index,
 )
 
 
@@ -122,9 +122,11 @@ def test_classes_define_their_methods_and_nested_classes(tmp_path: Path):
         ("Circle", "Circle.Unit"), ("Circle.Unit", "Circle.Unit.scale"),
     }
     assert all(edge["authority"] == "hard" for edge in index["edges"] if edge["relation"] == "DEFINES")
-    method_calls = {edge["target"] for edge in index["edges"]
-                    if edge["relation"] == "CALLS" and names.get(edge["source"]) == "Circle.grow"}
-    assert method_calls == {canonical_hash({"repo": "shapes", "symbol_reference": "Circle"})}
+    calls = {(names[edge["source"]], names.get(edge["target"], edge["target"]))
+             for edge in index["edges"] if edge["relation"] == "CALLS"}
+    # Calls now target atom ids. ``area()`` inside ``Circle.area`` is the
+    # module-level function: class scope is not visible inside a method.
+    assert calls == {("Circle.grow", "Circle"), ("Circle.area", "area")}
 
 
 def test_reindexing_is_byte_identical_across_locations(tmp_path: Path):

@@ -103,3 +103,175 @@ def verify_bundle(bundle: dict[str, Any], index: dict[str, Any]) -> bool:
         return False
     known = {atom["atom_id"] for atom in index.get("atoms", [])}
     return all(atom.get("atom_id") in known for atom in bundle.get("atoms", []))
+
+
+# -- graph queries: find-references, dependents and ancestry -------------------
+#
+# Every query reads only the verified index, so a light replica and a full node
+# holding the same atoms and edges return byte-identical answers. ``result_id``
+# addresses the answer itself (query, subject, depth, rows); ``index_root`` names
+# the graph it was computed from and is reported beside it, not hashed into it.
+
+GRAPH_QUERIES = ("callers", "callees", "dependents", "ancestry")
+DEFAULT_QUERY_DEPTH = 3
+MAX_QUERY_DEPTH = 8
+
+
+def _atoms_or_refuse(index: dict[str, Any], atom_id: str) -> dict[str, dict[str, Any]]:
+    """Return the index's atoms by id, refusing (``KeyError``) an id that is not one of them."""
+    atoms = {atom["atom_id"]: atom for atom in index.get("atoms", [])}
+    if atom_id not in atoms:
+        raise KeyError(atom_id)
+    return atoms
+
+
+def _check_depth(depth: int) -> None:
+    """Refuse a traversal depth outside the query window."""
+    if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= MAX_QUERY_DEPTH:
+        raise ValueError(f"depth must be an integer from 1 to {MAX_QUERY_DEPTH}")
+
+
+def _row(atom: dict[str, Any], edge: dict[str, Any], distance: int) -> dict[str, Any]:
+    """One result: the atom's citation fields plus the edge that reached it."""
+    return {"atom_id": atom["atom_id"], "repo": atom.get("repo"), "path": atom.get("path"),
+            "kind": atom.get("kind"), "symbol": atom.get("symbol"), "relation": edge["relation"],
+            "distance": distance, "edge_id": edge["edge_id"]}
+
+
+def _ordered(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort rows by distance, then location, then id: a total, portable order."""
+    return sorted(rows, key=lambda row: (row["distance"], row["path"] or "", row["symbol"] or "", row["atom_id"]))
+
+
+def _answer(index: dict[str, Any], query: str, atom_id: str, results: list[dict[str, Any]],
+            **extra: Any) -> dict[str, Any]:
+    """Wrap rows in a content-addressed answer bound to the index root."""
+    answer = {"kind": "gither.graph-query.v1", "query": query, "subject": atom_id, **extra, "results": results}
+    return {**answer, "result_id": canonical_hash(answer), "index_root": index["root"]}
+
+
+def _unresolved(edges: list[dict[str, Any]], names: dict[str, str]) -> list[dict[str, Any]]:
+    """Targets that are hashed names rather than atoms, once each, with the name recovered where known."""
+    rows: dict[str, dict[str, Any]] = {}
+    for edge in edges:
+        row = rows.setdefault(edge["target"], {"name": names.get(edge["target"]), "relation": edge["relation"],
+                                               "target": edge["target"], "edge_ids": []})
+        row["edge_ids"].append(edge["edge_id"])
+    return sorted(rows.values(), key=lambda row: (row["name"] or "", row["target"]))
+
+
+def _edges(index: dict[str, Any], *relations: str) -> list[dict[str, Any]]:
+    """The index's edges of the given relations, in edge-id order."""
+    return sorted((edge for edge in index.get("edges", []) if edge.get("relation") in relations),
+                  key=lambda edge: edge["edge_id"])
+
+
+def callers(index: dict[str, Any], atom_id: str) -> dict[str, Any]:
+    """Find references: the atoms whose resolved ``CALLS`` edges target ``atom_id``."""
+    atoms = _atoms_or_refuse(index, atom_id)
+    rows = [_row(atoms[edge["source"]], edge, 1) for edge in _edges(index, "CALLS")
+            if edge["target"] == atom_id and edge["source"] in atoms]
+    return _answer(index, "callers", atom_id, _ordered(rows))
+
+
+def callees(index: dict[str, Any], atom_id: str) -> dict[str, Any]:
+    """What ``atom_id`` calls: resolved atoms, plus the calls left unresolved, by name."""
+    atoms = _atoms_or_refuse(index, atom_id)
+    outgoing = [edge for edge in _edges(index, "CALLS") if edge["source"] == atom_id]
+    rows = [_row(atoms[edge["target"]], edge, 1) for edge in outgoing if edge["target"] in atoms]
+    subject = atoms[atom_id]
+    names = {canonical_hash({"repo": subject.get("repo"), "symbol_reference": name}): name
+             for name in subject.get("calls", [])}
+    unresolved = _unresolved([edge for edge in outgoing if edge["target"] not in atoms], names)
+    return _answer(index, "callees", atom_id, _ordered(rows), unresolved=unresolved)
+
+
+def _walk(atoms: dict[str, dict[str, Any]], steps: dict[str, list[tuple[dict[str, Any], str]]],
+          start: list[str], depth: int, seen: set[str], offset: int = 0) -> list[dict[str, Any]]:
+    """Breadth-first walk over ``steps`` (node -> [(edge, next node)]); each atom once, at its least distance."""
+    rows: list[dict[str, Any]] = []
+    frontier = start
+    for level in range(1, depth + 1):
+        found = sorted(((edge["edge_id"], nxt, edge) for node in frontier for edge, nxt in steps.get(node, [])),
+                       key=lambda item: item[:2])
+        frontier = []
+        for _, nxt, edge in found:
+            if nxt in atoms and nxt not in seen:
+                seen.add(nxt)
+                frontier.append(nxt)
+                rows.append(_row(atoms[nxt], edge, offset + level))
+    return rows
+
+
+def _steps(edges: list[dict[str, Any]], *, reverse: bool) -> dict[str, list[tuple[dict[str, Any], str]]]:
+    """Adjacency over ``edges``: source -> target, or target -> source when ``reverse``."""
+    steps: dict[str, list[tuple[dict[str, Any], str]]] = {}
+    for edge in edges:
+        start, end = (edge["target"], edge["source"]) if reverse else (edge["source"], edge["target"])
+        steps.setdefault(start, []).append((edge, end))
+    return steps
+
+
+def dependents(index: dict[str, Any], atom_id: str, *, depth: int = DEFAULT_QUERY_DEPTH) -> dict[str, Any]:
+    """Everything that depends on ``atom_id``: transitive callers and importers, up to ``depth`` hops.
+
+    The walk follows resolved ``CALLS`` and ``IMPORTS`` edges backwards. Each
+    dependent appears once, at its shortest distance, cited by the edge that
+    first reached it.
+    """
+    atoms = _atoms_or_refuse(index, atom_id)
+    _check_depth(depth)
+    steps = _steps(_edges(index, "CALLS", "IMPORTS"), reverse=True)
+    rows = _walk(atoms, steps, [atom_id], depth, {atom_id})
+    return _answer(index, "dependents", atom_id, _ordered(rows), depth=depth)
+
+
+def ancestry(index: dict[str, Any], atom_id: str, *, depth: int = DEFAULT_QUERY_DEPTH) -> dict[str, Any]:
+    """Where ``atom_id`` comes from: its ``DEFINES`` chain, then what its module imports.
+
+    First the full definition chain upwards (method -> class -> module), then
+    the in-repo modules that module imports, following ``IMPORTS`` forwards for
+    up to ``depth`` hops. ``unresolved`` lists the external modules imported
+    along the way.
+    """
+    atoms = _atoms_or_refuse(index, atom_id)
+    _check_depth(depth)
+    seen = {atom_id}
+    chain = _walk(atoms, _steps(_edges(index, "DEFINES"), reverse=True), [atom_id], MAX_QUERY_DEPTH, seen)
+    modules = [atom_id] + [row["atom_id"] for row in chain]
+    modules = [item for item in modules if atoms[item].get("kind") == "module"]
+    imports = _edges(index, "IMPORTS")
+    rows = chain + _walk(atoms, _steps(imports, reverse=False), modules, depth, seen, offset=len(chain))
+    visited = {item for item in modules} | {row["atom_id"] for row in rows if row["relation"] == "IMPORTS"}
+    names = {canonical_hash({"repo": atoms[item].get("repo"), "external_module": name}): name
+             for item in visited for name in atoms[item].get("imports", [])}
+    external = [edge for edge in imports if edge["source"] in visited and edge["target"] not in atoms]
+    return _answer(index, "ancestry", atom_id, _ordered(rows), depth=depth, unresolved=_unresolved(external, names))
+
+
+def graph_query(index: dict[str, Any], query: str, atom_id: str, *,
+                depth: int = DEFAULT_QUERY_DEPTH) -> dict[str, Any]:
+    """Run one of :data:`GRAPH_QUERIES` by name; ``depth`` applies to dependents and ancestry.
+
+    Raises ``KeyError`` for an id that is not an atom of the index and
+    ``ValueError`` for an unknown query or a depth outside 1..``MAX_QUERY_DEPTH``.
+    """
+    _check_depth(depth)  # for every query, so all surfaces refuse the same requests
+    if query == "callers":
+        return callers(index, atom_id)
+    if query == "callees":
+        return callees(index, atom_id)
+    if query == "dependents":
+        return dependents(index, atom_id, depth=depth)
+    if query == "ancestry":
+        return ancestry(index, atom_id, depth=depth)
+    raise ValueError(f"unknown graph query {query!r}; expected one of {', '.join(GRAPH_QUERIES)}")
+
+
+def call_resolution(index: dict[str, Any]) -> dict[str, Any]:
+    """Count ``CALLS`` edges that target an atom (resolved) against those left as hashed names."""
+    atoms = {atom["atom_id"] for atom in index.get("atoms", [])}
+    calls = [edge for edge in index.get("edges", []) if edge.get("relation") == "CALLS"]
+    resolved = sum(1 for edge in calls if edge["target"] in atoms)
+    return {"calls": len(calls), "resolved": resolved, "unresolved": len(calls) - resolved,
+            "rate": round(resolved / len(calls), 3) if calls else 0.0}

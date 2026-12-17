@@ -29,7 +29,10 @@ from .peer import PeerIdentity
 from .p2p import build_p2p_manifest, load_p2p_manifest, verify_p2p_manifest, write_p2p_manifest
 from .review import build_review_pack, review_pack_markdown
 from .knowledge import index_repository, merge_indices, verify_index, write_index
-from .retrieval import load_index, pattern_bundle, search
+from .retrieval import (
+    DEFAULT_QUERY_DEPTH, GRAPH_QUERIES, MAX_QUERY_DEPTH, call_resolution, graph_query, load_index,
+    pattern_bundle, search,
+)
 from .runstate import checkpoint, load_state
 from .chemfield import verify_chemfield_release
 from .vank_release import verify_vank_market_release
@@ -81,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         "import-bt-message": handle_import_bt_message,
         "import-bt-artifact": handle_import_bt_artifact,
         "query": handle_query,
+        "refs": handle_refs,
         "serve": handle_serve,
         "mcp": handle_mcp,
         "run-status": handle_run_status,
@@ -139,6 +143,13 @@ def _add_workspace_commands(subparsers) -> None:
     query.add_argument("--index", default=".gither/index/code-graph.json")
     query.add_argument("--limit", type=int, default=10)
     query.add_argument("--bundle", action="store_true", help="return one verifiable pattern bundle")
+
+    refs = subparsers.add_parser("refs", help="callers, callees, dependents or ancestry of one atom in a verified index")
+    refs.add_argument("graph_query", choices=GRAPH_QUERIES, help="which graph query to answer")
+    refs.add_argument("atom_id", help="atom id, e.g. from `gither query`")
+    refs.add_argument("--index", default=".gither/index/code-graph.json")
+    refs.add_argument("--depth", type=int, default=DEFAULT_QUERY_DEPTH,
+                      help=f"hops for dependents/ancestry (1-{MAX_QUERY_DEPTH})")
 
     serve = subparsers.add_parser("serve", help="serve REST and server-rendered Gither console")
     serve.add_argument("--index", default=".gither/index/code-graph.json")
@@ -397,12 +408,13 @@ def handle_index(args: argparse.Namespace) -> int:
         index = merge_indices(index, extra_index)
     output = write_index(index, Path(args.output) if args.output else repo / ".gither" / "index")
     summary = {"output": str(output), "root": index["root"], "atoms": len(index["atoms"]),
-               "edges": len(index["edges"]), "errors": verify_index(index)}
+               "edges": len(index["edges"]), "call_resolution": call_resolution(index), "errors": verify_index(index)}
     checkpoint("index", summary)
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
         print(f"indexed {summary['atoms']} atoms / {summary['edges']} edges")
+        print("calls resolved to atoms: {resolved}/{calls} ({rate:.1%})".format(**summary["call_resolution"]))
         print(f"root: {summary['root']}")
         print(f"wrote {output}")
     return 1 if summary["errors"] else 0
@@ -459,6 +471,20 @@ def handle_query(args: argparse.Namespace) -> int:
         result = {"index_root": index["root"], "results": results}
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if results else 1
+
+
+def handle_refs(args: argparse.Namespace) -> int:
+    """Answer one graph query from a verified index; refuse unknown ids and out-of-window depths."""
+    index = load_index(Path(args.index))
+    try:
+        result = graph_query(index, args.graph_query, args.atom_id, depth=args.depth)
+    except (KeyError, ValueError) as exc:
+        reason = "unknown atom id" if isinstance(exc, KeyError) else str(exc)
+        print(json.dumps({"refused": reason, "subject": args.atom_id, "index_root": index["root"]}, sort_keys=True),
+              file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
 
 
 def handle_serve(args: argparse.Namespace) -> int:

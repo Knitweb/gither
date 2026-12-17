@@ -8,14 +8,25 @@ try:  # mcp>=2 renamed FastMCP to MCPServer with the same constructor, tool() an
 except ImportError:  # mcp<2
     from mcp.server.fastmcp import FastMCP
 
-from .retrieval import load_index, pattern_bundle, search, verify_bundle
+from .retrieval import DEFAULT_QUERY_DEPTH, graph_query, load_index, pattern_bundle, search, verify_bundle
+
+
+def _graph_answer(index_path: Path, query: str, atom_id: str, depth: int = DEFAULT_QUERY_DEPTH) -> dict:
+    """Run one graph query on a freshly verified index; refuse unknown ids and bad depths as data."""
+    index = load_index(index_path)
+    try:
+        return graph_query(index, query, atom_id, depth=depth)
+    except (KeyError, ValueError) as exc:
+        reason = "unknown atom id" if isinstance(exc, KeyError) else str(exc)
+        return {"refused": reason, "query": query, "subject": atom_id, "index_root": index["root"]}
 
 
 def create_mcp(index_path: Path) -> FastMCP:
     """Create an MCP server whose tools reload and verify the index at ``index_path`` on every call."""
     server = FastMCP(
         "gither",
-        instructions="Search verified Gither CodeAtoms. Vector-like candidates are never facts; cite bundle and index root.",
+        instructions=("Search verified Gither CodeAtoms and walk their resolved call/import graph. "
+                      "Vector-like candidates are never facts; cite bundle or result_id and index root."),
     )
 
     @server.tool()
@@ -35,5 +46,25 @@ def create_mcp(index_path: Path) -> FastMCP:
         index = load_index(index_path)
         bundle = pattern_bundle(index, atom_id)
         return {"valid": verify_bundle(bundle, index), "bundle_id": bundle["bundle_id"], "index_root": index["root"]}
+
+    @server.tool()
+    def find_callers(atom_id: str) -> dict:
+        """Find references: atoms whose resolved CALLS edges target this atom."""
+        return _graph_answer(index_path, "callers", atom_id)
+
+    @server.tool()
+    def find_callees(atom_id: str) -> dict:
+        """Atoms this atom calls, plus the calls left unresolved (builtins, third-party, dynamic)."""
+        return _graph_answer(index_path, "callees", atom_id)
+
+    @server.tool()
+    def find_dependents(atom_id: str, depth: int = DEFAULT_QUERY_DEPTH) -> dict:
+        """Transitive callers and importers of this atom, up to ``depth`` hops."""
+        return _graph_answer(index_path, "dependents", atom_id, depth)
+
+    @server.tool()
+    def get_ancestry(atom_id: str, depth: int = DEFAULT_QUERY_DEPTH) -> dict:
+        """The atom's DEFINES chain (method, class, module), then the modules that module imports."""
+        return _graph_answer(index_path, "ancestry", atom_id, depth)
 
     return server
