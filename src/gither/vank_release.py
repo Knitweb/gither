@@ -9,6 +9,7 @@ from .canonical import cid
 
 
 def verify_vank_market_release(path: Path, *, require_enabled: bool = False) -> list[str]:
+    """Return why a Vank Base market release must not go live; an empty list means it passes."""
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:

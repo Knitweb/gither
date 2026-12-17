@@ -389,6 +389,7 @@ def handle_graph(args: argparse.Namespace) -> int:
 
 
 def handle_index(args: argparse.Namespace) -> int:
+    """Index a repository (plus any ``--extra-repo``), write the graph and report its root."""
     repo = Path(args.repo).resolve()
     index = index_repository(repo, repo_name=args.name, license_name=args.license_name)
     for extra in args.extra_repos:
@@ -408,6 +409,7 @@ def handle_index(args: argparse.Namespace) -> int:
 
 
 def handle_verify_index(args: argparse.Namespace) -> int:
+    """Check an exported code graph's atom, implementation, edge and root identities."""
     index = json.loads(Path(args.index).read_text(encoding="utf-8"))
     errors = verify_index(index)
     result = {"ok": not errors, "root": index.get("root"), "errors": errors}
@@ -416,6 +418,7 @@ def handle_verify_index(args: argparse.Namespace) -> int:
 
 
 def handle_verify_vank_market_release(args: argparse.Namespace) -> int:
+    """Run the independent Gither gate on a Vank Base market release."""
     errors = verify_vank_market_release(Path(args.release), require_enabled=args.require_enabled)
     result = {"ok": not errors, "errors": errors, "release": args.release}
     print(json.dumps(result, indent=2, sort_keys=True) if args.json else ("Vank market release: ok" if not errors else "Vank market release: invalid\n" + "\n".join(errors)))
@@ -423,6 +426,7 @@ def handle_verify_vank_market_release(args: argparse.Namespace) -> int:
 
 
 def handle_import_bt_message(args: argparse.Namespace) -> int:
+    """Verify a BT message file and store it in the local CAS."""
     message = json.loads(Path(args.record).read_text(encoding="utf-8"))
     result = import_bt_message(message, cas=LocalCas(Path(args.cas) / "records"))
     output = {"ok": True, "record_cid": result.stored_cid, "kind": result.record.kind, "verified": True}
@@ -432,6 +436,7 @@ def handle_import_bt_message(args: argparse.Namespace) -> int:
 
 
 def handle_import_bt_artifact(args: argparse.Namespace) -> int:
+    """Verify a BT artifact manifest and payload and store both in the local CAS."""
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     root = Path(args.cas)
     result = import_bt_artifact(manifest, Path(args.payload).read_bytes(), cas=LocalCas(root / "records"), payload_cas=BinaryCas(root / "payloads"))
@@ -442,6 +447,7 @@ def handle_import_bt_artifact(args: argparse.Namespace) -> int:
 
 
 def handle_query(args: argparse.Namespace) -> int:
+    """Search a verified index; with ``--bundle``, print the top hit's pattern bundle."""
     index = load_index(Path(args.index))
     results = search(index, args.query, limit=args.limit)
     if args.bundle:
@@ -456,6 +462,7 @@ def handle_query(args: argparse.Namespace) -> int:
 
 
 def handle_serve(args: argparse.Namespace) -> int:
+    """Serve the REST API and web console for one verified index."""
     import uvicorn
     from .web import create_app
     uvicorn.run(create_app(Path(args.index)), host=args.host, port=args.port)
@@ -463,17 +470,20 @@ def handle_serve(args: argparse.Namespace) -> int:
 
 
 def handle_mcp(args: argparse.Namespace) -> int:
+    """Run the MCP server for one verified index over stdio."""
     from .mcp_server import create_mcp
     create_mcp(Path(args.index)).run()
     return 0
 
 
 def handle_run_status(_args: argparse.Namespace) -> int:
+    """Print the crash-resumable run-state checkpoints."""
     print(json.dumps(load_state(), indent=2, sort_keys=True))
     return 0
 
 
 def handle_verify_chemfield_release(args: argparse.Namespace) -> int:
+    """Check a ChemField release manifest against Gither's release gate."""
     errors = verify_chemfield_release(Path(args.release), require_minimum=args.require_minimum)
     result = {"ok": not errors, "release": str(Path(args.release)), "errors": errors}
     print(json.dumps(result, indent=2, sort_keys=True) if args.json else ("ChemField release: ok" if not errors else "ChemField release: blocked\n" + "\n".join(errors)))
