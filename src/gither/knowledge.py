@@ -288,9 +288,10 @@ def index_repository(repo: Path, *, repo_name: str | None = None,
     """
     index = index_python_repository(repo, repo_name=repo_name, license_name=license_name)
     try:
-        from tree_sitter_language_pack import get_parser
-        parser_status = {language: bool(get_parser(language)) for language in ("python", "typescript", "go", "rust", "java")}
-    except (ImportError, ValueError):
+        # get_language exists in every pack release; 2.x removed get_parser.
+        from tree_sitter_language_pack import get_language
+        parser_status = {language: bool(get_language(language)) for language in ("python", "typescript", "go", "rust", "java")}
+    except Exception:  # capability probe: missing pack, unknown grammar or failed grammar download
         parser_status = {language: False for language in ("python", "typescript", "go", "rust", "java")}
     repo = repo.resolve()
     name = repo_name or repo.name
