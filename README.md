@@ -240,9 +240,20 @@ Tree-sitter/SCIP workers can publish the same language-neutral schema later):
 gither index --repo . --license Apache-2.0
 gither verify-index --index .gither/index/code-graph.json
 gither query "content addressed code atom" --index .gither/index/code-graph.json --bundle
+gither refs callers <atom-id> --index .gither/index/code-graph.json
+gither refs dependents <atom-id> --depth 2
 gither serve --index .gither/index/code-graph.json
 gither run-status
 ```
+
+`gither refs` answers four graph queries for one atom: `callers` (find references),
+`callees`, `dependents` (transitive callers and importers) and `ancestry` (the
+`DEFINES` chain, then the modules its module imports). `CALLS` and `IMPORTS` edges
+point at atom ids only where same-module scope, imports, `self.`/`cls.` methods or
+a `x = Cls(...)` local resolve them deterministically; every other call keeps its
+hashed name with `unresolved` evidence. Each answer carries a `result_id` over the
+answer and the `index_root` it was computed from, so a replica and a full node can
+compare results directly. An unknown atom id or a depth outside 1-8 is refused.
 
 Gate a source-backed ChemField Fabric/Pulse release independently of its browser graph:
 
@@ -325,11 +336,14 @@ The equivalent API calls are deliberately small and auditable:
 
 ```bash
 curl 'http://127.0.0.1:8936/v1/search?q=receipt%20verification'
+curl 'http://127.0.0.1:8936/v1/atoms/<atom-id>/callers'
+curl 'http://127.0.0.1:8936/v1/atoms/<atom-id>/dependents?depth=2'
 curl 'http://127.0.0.1:8936/healthz'
 ```
 
 For agent clients, start `gither mcp --index .gither/index/code-graph.json`.
-It provides `search_code`, `get_pattern_bundle`, and `verify_pattern_bundle` over
+It provides `search_code`, `get_pattern_bundle`, `verify_pattern_bundle`,
+`find_callers`, `find_callees`, `find_dependents` and `get_ancestry` over
 MCP stdio. See [the operations guide](docs/OPERATIONS.md) for user services,
 checkpoint recovery, corpus manifests, and the review-receipt workflow.
 

@@ -14,6 +14,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Literal
 
+from .references import ParsedModule, Reference, resolve_references
+
 Authority = Literal["hard", "curated", "learned"]
 _Definition = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 
@@ -202,18 +204,36 @@ def _definitions(body: list[ast.stmt], prefix: str = "",
             yield from _definitions(block.body, prefix, parent)
 
 
+def _reference_edges(repo_name: str, references: list[Reference]) -> list[GraphEdge]:
+    """Turn references into unique edges; an unresolved one keeps its pre-resolution hashed target."""
+    edges: dict[str, GraphEdge] = {}
+    for reference in references:
+        if reference.target:
+            edge = GraphEdge(reference.source, reference.target, reference.relation, "hard",
+                             ("python-ast", "resolved"))
+        else:
+            key = "symbol_reference" if reference.relation == "CALLS" else "external_module"
+            edge = GraphEdge(reference.source, canonical_hash({"repo": repo_name, key: reference.name}),
+                             reference.relation, "hard", ("python-ast", "unresolved"))
+        edges.setdefault(edge.identity(), edge)
+    return list(edges.values())
+
+
 def index_python_repository(repo: Path, *, repo_name: str | None = None,
                             license_name: str | None = None) -> dict[str, Any]:
     """Index Python files into CodeAtoms and deterministic parser-derived edges.
 
     Every module, class, function, method and nested class gets exactly one atom.
     ``DEFINES`` edges run from a module to its top-level symbols and from a class
-    to its methods and nested classes.
+    to its methods and nested classes. ``IMPORTS`` and ``CALLS`` edges target an
+    atom id where :mod:`gither.references` resolves them deterministically, and
+    otherwise the hashed name, with ``unresolved`` evidence.
     """
     repo = repo.resolve()
     repo_name = repo_name or repo.name
     atoms: list[CodeAtom] = []
     edges: list[GraphEdge] = []
+    parsed: list[ParsedModule] = []
     seen: set[str] = set()
     defined: set[tuple[str, str]] = set()
     files = sorted(path for path in repo.rglob("*.py") if ".git" not in path.parts and ".gither" not in path.parts)
@@ -229,9 +249,7 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
                 "signature": None, "imports": imports, "calls": calls, "license": license_name}
         module = _make_atom(provenance={"parser": "python-ast"}, **base)
         atoms.append(module)
-        for imported in imports:
-            imported_id = canonical_hash({"repo": repo_name, "external_module": imported})
-            edges.append(GraphEdge(module.atom_id, imported_id, "IMPORTS", "hard", ("python-ast",)))
+        definitions: list[tuple[ast.ClassDef | None, _Definition, str]] = []
         class_ids: dict[int, str] = {}  # id(ClassDef node) -> atom id
         for qualname, parent, node in _definitions(tree.body):
             kind = "class" if isinstance(node, ast.ClassDef) else "function"
@@ -247,6 +265,7 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
             if isinstance(node, ast.ClassDef):
                 class_ids[id(node)] = atom.atom_id
             owner = module.atom_id if parent is None else class_ids[id(parent)]
+            definitions.append((parent, node, atom.atom_id))
             if (owner, atom.atom_id) not in defined:
                 defined.add((owner, atom.atom_id))
                 edges.append(GraphEdge(owner, atom.atom_id, "DEFINES", "hard", ("python-ast",)))
@@ -254,9 +273,8 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
                 continue  # byte-identical redefinition: one symbol, one atom
             seen.add(atom.atom_id)
             atoms.append(atom)
-            for call in child_calls:
-                call_id = canonical_hash({"repo": repo_name, "symbol_reference": call})
-                edges.append(GraphEdge(atom.atom_id, call_id, "CALLS", "hard", ("python-ast",)))
+        parsed.append(ParsedModule(rel, tree, module.atom_id, tuple(definitions)))
+    edges.extend(_reference_edges(repo_name, resolve_references(parsed)))
     atom_payload = [asdict(atom) for atom in atoms]
     implementations: dict[str, dict[str, Any]] = {}
     for atom in atoms:

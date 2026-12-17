@@ -36,8 +36,11 @@ For an agent-local stdio interface, run:
 gither mcp --index "$GITHER_INDEX_PATH"
 ```
 
-It exposes `search_code`, `get_pattern_bundle` and `verify_pattern_bundle`.
-All three read the same validated index used by the REST and web console.
+It exposes `search_code`, `get_pattern_bundle` and `verify_pattern_bundle`, plus
+the graph queries `find_callers`, `find_callees`, `find_dependents` and
+`get_ancestry`. All of them read the same validated index used by the REST and
+web console; a graph query for an unknown atom id or an out-of-window depth
+returns a `refused` answer instead of a result.
 
 `gither.economy.settle_testnet_usage` is intentionally ledger-neutral: it turns
 valid, undisputed signed usage receipts into a deterministic integer-credit
