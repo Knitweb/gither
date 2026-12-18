@@ -150,26 +150,42 @@ def test_calls_resolve_by_scope_imports_and_receiver(tmp_path: Path):
     }
 
 
-def test_imports_resolve_to_in_repo_module_atoms(tmp_path: Path):
+def test_imports_become_typed_depends_on_and_imports_from_edges(tmp_path: Path):
     index = index_python_repository(write_pkg(tmp_path / "repo"), repo_name="pkg")
-    resolved, unresolved = _edges(index, "IMPORTS")
+    resolved, outside = _edges(index, "DEPENDS_ON")
     assert resolved == {
-        ("__init__.py:<module>", "impl.py:<module>"),
-        ("app.py:<module>", "__init__.py:<module>"), ("app.py:<module>", "impl.py:<module>"),
+        ("__init__.py:<module>", "impl.py:<module>"), ("app.py:<module>", "__init__.py:<module>"),
+        ("app.py:<module>", "impl.py:<module>"), ("app.py:local_import", "impl.py:<module>"),
     }
-    external = lambda name: canonical_hash({"repo": "pkg", "external_module": name})  # noqa: E731
-    assert unresolved == {"impl.py:<module>": {external("json")}, "app.py:<module>": {external("fast")}}
+    external = {node["node_id"]: node["name"] for node in index["externals"]}
+    assert {source: {external[target] for target in targets} for source, targets in outside.items()} == {
+        "impl.py:<module>": {"json"}, "app.py:<module>": {"fast"},
+    }
+    resolved, outside = _edges(index, "IMPORTS_FROM")
+    assert resolved == {
+        ("__init__.py:<module>", "impl.py:helper"), ("app.py:<module>", "impl.py:<module>"),
+        ("app.py:<module>", "impl.py:Shape"), ("app.py:<module>", "impl.py:helper"),
+        ("app.py:local_import", "impl.py:helper"),
+    }
+    assert {source: {external[target] for target in targets} for source, targets in outside.items()} == {
+        "app.py:<module>": {"fast.speed"},
+    }
 
 
 def test_reference_edges_are_marked_and_unresolved_ids_are_unchanged(tmp_path: Path):
     index = index_python_repository(write_pkg(tmp_path / "repo"), repo_name="pkg")
     atoms = {atom["atom_id"]: atom for atom in index["atoms"]}
+    externals = {node["node_id"] for node in index["externals"]}
     for edge in index["edges"]:
         if edge["relation"] == "DEFINES":
             assert edge["evidence"] == ("python-ast",)
             continue
         resolved = edge["target"] in atoms
-        assert edge["evidence"] == ("python-ast", "resolved" if resolved else "unresolved")
+        status = "resolved" if resolved else "external" if edge["target"] in externals else "unresolved"
+        if edge["relation"] == "CALLS":
+            assert edge["evidence"] == ("python-ast", status)
+        else:  # import edges also carry the imported name, outside edge identity
+            assert edge["evidence"][:2] == ("python-ast", status) and edge["evidence"][2]
         if resolved and edge["relation"] == "CALLS":  # the target is what the source names
             source, target = atoms[edge["source"]], atoms[edge["target"]]
             assert target["symbol"].rsplit(".", 1)[-1] in source["calls"]

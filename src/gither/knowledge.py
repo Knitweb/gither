@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Literal
 
+from .dependencies import SourceModule, resolve_dependencies
 from .references import ParsedModule, Reference, resolve_references
 
 Authority = Literal["hard", "curated", "learned"]
@@ -21,8 +22,8 @@ _Definition = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 
 __all__ = [
     "Authority", "CodeAtom", "ImplementationAtom", "GraphEdge", "ProofObligation",
-    "ProofReceipt", "canonical_hash", "index_python_repository", "index_repository", "merge_indices",
-    "verify_index", "write_index",
+    "ProofReceipt", "canonical_hash", "external_node", "index_python_repository", "index_repository",
+    "merge_indices", "verify_index", "write_index",
 ]
 
 
@@ -204,19 +205,52 @@ def _definitions(body: list[ast.stmt], prefix: str = "",
             yield from _definitions(block.body, prefix, parent)
 
 
-def _reference_edges(repo_name: str, references: list[Reference]) -> list[GraphEdge]:
-    """Turn references into unique edges; an unresolved one keeps its pre-resolution hashed target."""
+def external_node(language: str, name: str) -> dict[str, str]:
+    """Return the content-addressed node of an imported module or package outside every indexed repo.
+
+    The id depends only on the ecosystem and the imported name, not on the
+    importing repository, so every repo that imports ``numpy`` shares one node.
+    """
+    identity = {"kind": "external", "language": language, "name": name}
+    return {"node_id": canonical_hash(identity), **identity}
+
+
+def _reference_edges(repo_name: str, references: list[Reference],
+                     parser: str = "python-ast") -> tuple[list[GraphEdge], dict[str, dict[str, str]]]:
+    """Turn references into unique edges plus the external nodes they reach.
+
+    An unresolved ``CALLS`` edge keeps its pre-resolution hashed target, so its
+    id does not change. Import edges (``DEPENDS_ON``, ``IMPORTS_FROM``) carry the
+    imported name as third evidence item, outside edge identity, and target an
+    atom, an external node, or a repo-scoped hashed name when unresolved.
+    """
     edges: dict[str, GraphEdge] = {}
+    externals: dict[str, dict[str, str]] = {}
     for reference in references:
+        status = "resolved" if reference.target else "external" if reference.external else "unresolved"
+        evidence = (parser, status) if reference.relation == "CALLS" else (parser, status, reference.name)
         if reference.target:
-            edge = GraphEdge(reference.source, reference.target, reference.relation, "hard",
-                             ("python-ast", "resolved"))
+            target = reference.target
+        elif reference.external:
+            node = external_node(reference.external, reference.name)
+            externals[node["node_id"]] = node
+            target = node["node_id"]
         else:
-            key = "symbol_reference" if reference.relation == "CALLS" else "external_module"
-            edge = GraphEdge(reference.source, canonical_hash({"repo": repo_name, key: reference.name}),
-                             reference.relation, "hard", ("python-ast", "unresolved"))
+            key = "symbol_reference" if reference.relation == "CALLS" else "unresolved_import"
+            target = canonical_hash({"repo": repo_name, key: reference.name})
+        edge = GraphEdge(reference.source, target, reference.relation, "hard", evidence)
         edges.setdefault(edge.identity(), edge)
-    return list(edges.values())
+    return list(edges.values()), externals
+
+
+def _index_root(atom_ids: Iterable[str], implementation_ids: Iterable[str], edge_ids: Iterable[str]) -> str:
+    """The index root: one hash over the sorted atom, implementation and edge ids.
+
+    External nodes are not hashed in separately: each one's id is the hash of
+    its content, and the edges that reach it are part of the root.
+    """
+    return canonical_hash({"atoms": sorted(atom_ids), "implementations": sorted(implementation_ids),
+                           "edges": sorted(edge_ids)})
 
 
 def index_python_repository(repo: Path, *, repo_name: str | None = None,
@@ -225,9 +259,11 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
 
     Every module, class, function, method and nested class gets exactly one atom.
     ``DEFINES`` edges run from a module to its top-level symbols and from a class
-    to its methods and nested classes. ``IMPORTS`` and ``CALLS`` edges target an
-    atom id where :mod:`gither.references` resolves them deterministically, and
-    otherwise the hashed name, with ``unresolved`` evidence.
+    to its methods and nested classes. ``CALLS``, ``DEPENDS_ON`` and ``IMPORTS_FROM``
+    edges target an atom id where :mod:`gither.references` resolves them
+    deterministically. Imports outside the repository target an external node,
+    listed under ``externals``; anything else keeps a hashed name, with
+    ``unresolved`` evidence.
     """
     repo = repo.resolve()
     repo_name = repo_name or repo.name
@@ -274,7 +310,8 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
             seen.add(atom.atom_id)
             atoms.append(atom)
         parsed.append(ParsedModule(rel, tree, module.atom_id, tuple(definitions)))
-    edges.extend(_reference_edges(repo_name, resolve_references(parsed)))
+    reference_edges, externals = _reference_edges(repo_name, resolve_references(parsed))
+    edges.extend(reference_edges)
     atom_payload = [asdict(atom) for atom in atoms]
     implementations: dict[str, dict[str, Any]] = {}
     for atom in atoms:
@@ -285,11 +322,10 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
         )
         implementations.setdefault(implementation.implementation_id, asdict(implementation))
     edge_payload = [{**asdict(edge), "edge_id": edge.identity()} for edge in edges]
-    root = canonical_hash({"atoms": sorted(atom.atom_id for atom in atoms),
-                           "implementations": sorted(implementations),
-                           "edges": sorted(edge["edge_id"] for edge in edge_payload)})
+    root = _index_root((atom.atom_id for atom in atoms), implementations, (edge["edge_id"] for edge in edge_payload))
     return {"schema": "gither.code-knowledge.v2", "repo": repo_name, "root": root,
             "atoms": atom_payload, "implementations": list(implementations.values()), "edges": edge_payload,
+            "externals": [externals[key] for key in sorted(externals)],
             "proof_obligations": [], "proof_receipts": []}
 
 
@@ -303,8 +339,9 @@ def index_repository(repo: Path, *, repo_name: str | None = None,
     """Index the pilot languages without overstating parser authority.
 
     Python receives its native AST symbol/call extraction. Other pilot languages
-    are admitted as content-addressed module occurrences now, with a labelled
-    source normalizer and no semantic edges. A Tree-sitter worker may later add
+    are admitted as content-addressed module occurrences, with a labelled
+    source normalizer, plus the ``DEPENDS_ON`` edges their imports give
+    (:mod:`gither.dependencies`). A Tree-sitter worker may later add
     definitions to the same occurrence schema; it must not rewrite identities.
     """
     index = index_python_repository(repo, repo_name=repo_name, license_name=license_name)
@@ -318,13 +355,19 @@ def index_repository(repo: Path, *, repo_name: str | None = None,
     name = repo_name or repo.name
     atoms = list(index["atoms"])
     implementations = {item["implementation_id"]: item for item in index["implementations"]}
+    modules: list[SourceModule] = []
+    manifests: dict[str, str] = {}
     for path in sorted(repo.rglob("*")):
-        language = _MODULE_SUFFIXES.get(path.suffix.lower()) if path.is_file() else None
-        if not language or ".git" in path.parts or ".gither" in path.parts:
+        if ".git" in path.parts or ".gither" in path.parts or not path.is_file():
+            continue
+        rel = path.relative_to(repo).as_posix()
+        if path.name in {"go.mod", "Cargo.toml"}:
+            manifests[rel] = path.read_text(encoding="utf-8", errors="replace")
+        language = _MODULE_SUFFIXES.get(path.suffix.lower())
+        if not language:
             continue
         source = path.read_text(encoding="utf-8")
         raw_hash = "sha256:" + hashlib.sha256(source.encode("utf-8")).hexdigest()
-        rel = path.relative_to(repo).as_posix()
         atom = _make_atom(
             provenance={"parser": "source-module-v1", "semantic_status": "pending-tree-sitter"},
             raw_source_hash=raw_hash, normalized_ast_hash=raw_hash, repo=name, path=rel,
@@ -332,16 +375,22 @@ def index_repository(repo: Path, *, repo_name: str | None = None,
             license=license_name, normalizer=f"{language}-source-v1",
         )
         atoms.append(asdict(atom))
+        modules.append(SourceModule(rel, language, source.encode("utf-8"), atom.atom_id))
         implementation = ImplementationAtom(
             implementation_id=atom.implementation_id, language=atom.language, kind=atom.kind,
             raw_source_hash=atom.raw_source_hash, normalized_ast_hash=atom.normalized_ast_hash,
             symbol=None, signature=None, normalizer=atom.normalizer,
         )
         implementations.setdefault(atom.implementation_id, asdict(implementation))
-    root = canonical_hash({"atoms": sorted(item["atom_id"] for item in atoms),
-                           "implementations": sorted(implementations),
-                           "edges": sorted(edge["edge_id"] for edge in index["edges"])})
+    dependency_edges, dependency_externals = _reference_edges(name, resolve_dependencies(modules, manifests),
+                                                              "tree-sitter")
+    known = {edge["edge_id"] for edge in index["edges"]}
+    edges = index["edges"] + [{**asdict(edge), "edge_id": edge.identity()} for edge in dependency_edges
+                              if edge.identity() not in known]
+    externals = {node["node_id"]: node for node in index.get("externals", [])} | dependency_externals
+    root = _index_root((item["atom_id"] for item in atoms), implementations, (edge["edge_id"] for edge in edges))
     return {**index, "root": root, "atoms": atoms, "implementations": list(implementations.values()),
+            "edges": edges, "externals": [externals[key] for key in sorted(externals)],
             "parser_capabilities": parser_status}
 
 
@@ -358,6 +407,7 @@ def merge_indices(*indices: dict[str, Any]) -> dict[str, Any]:
     atoms_by_id: dict[str, dict[str, Any]] = {}
     implementations_by_id: dict[str, dict[str, Any]] = {}
     edges_by_id: dict[str, dict[str, Any]] = {}
+    externals_by_id: dict[str, dict[str, Any]] = {}
     for index in indices:
         for atom in index.get("atoms", []):
             atoms_by_id.setdefault(atom["atom_id"], atom)
@@ -365,13 +415,14 @@ def merge_indices(*indices: dict[str, Any]) -> dict[str, Any]:
             implementations_by_id.setdefault(implementation["implementation_id"], implementation)
         for edge in index.get("edges", []):
             edges_by_id.setdefault(edge["edge_id"], edge)
+        for node in index.get("externals", []):
+            externals_by_id.setdefault(node["node_id"], node)
     atoms = list(atoms_by_id.values())
     edges = list(edges_by_id.values())
-    root = canonical_hash({"atoms": sorted(atoms_by_id),
-                           "implementations": sorted(implementations_by_id),
-                           "edges": sorted(edges_by_id)})
+    root = _index_root(atoms_by_id, implementations_by_id, edges_by_id)
     return {"schema": "gither.code-knowledge.v2", "repo": "merged", "root": root,
             "atoms": atoms, "implementations": list(implementations_by_id.values()), "edges": edges,
+            "externals": [externals_by_id[key] for key in sorted(externals_by_id)],
             "proof_obligations": [], "proof_receipts": []}
 
 
@@ -396,10 +447,27 @@ def verify_index(index: dict[str, Any]) -> list[str]:
             errors.append(f"invalid edge authority: {edge.get('authority')}")
         if edge.get("source") not in atom_ids:
             errors.append(f"edge source is not an atom: {edge.get('source')}")
-    expected_root = canonical_hash({"atoms": sorted(atom_ids), "implementations": sorted(implementation_ids),
-                                    "edges": sorted(edge["edge_id"] for edge in index.get("edges", []))})
+    errors.extend(_verify_externals(index))
+    expected_root = _index_root(atom_ids, implementation_ids, (edge["edge_id"] for edge in index.get("edges", [])))
     if index.get("root") != expected_root:
         errors.append("index root mismatch")
+    return errors
+
+
+def _verify_externals(index: dict[str, Any]) -> list[str]:
+    """Each external node must hash to its id, and be the target of an edge; external edges must reach one."""
+    errors: list[str] = []
+    external_ids: set[str] = set()
+    for node in index.get("externals", []):
+        if node.get("node_id") != canonical_hash({key: value for key, value in node.items() if key != "node_id"}):
+            errors.append(f"external node identity mismatch: {node.get('name')}")
+        external_ids.add(node.get("node_id"))
+    targets = {edge.get("target") for edge in index.get("edges", [])}
+    errors.extend(f"external node is not an edge target: {node_id}" for node_id in sorted(external_ids - targets))
+    for edge in index.get("edges", []):
+        evidence = edge.get("evidence") or ()
+        if len(evidence) > 1 and evidence[1] == "external" and edge.get("target") not in external_ids:
+            errors.append(f"external edge target is not an external node: {edge.get('target')}")
     return errors
 
 
@@ -414,6 +482,9 @@ def write_index(index: dict[str, Any], destination: Path) -> Path:
     for implementation in index.get("implementations", []):
         (objects / f"implementation-{implementation['implementation_id'].split(':', 1)[1]}.json").write_text(
             json.dumps(implementation, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    for node in index.get("externals", []):
+        (objects / f"external-{node['node_id'].split(':', 1)[1]}.json").write_text(
+            json.dumps(node, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     out = destination / "code-graph.json"
     out.write_text(json.dumps(index, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     return out

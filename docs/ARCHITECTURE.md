@@ -82,11 +82,17 @@ The Python implementation is intentionally deterministic: module/function/class
 atoms carry raw-source and normalized-AST hashes, imports and calls. Methods and
 nested classes are atoms too, with qualified symbols (`Class.method`,
 `Outer.Inner.method`) and a `DEFINES` edge from their class. `CALLS` edges run
-from the innermost atom containing the call, and `CALLS`/`IMPORTS` edges target
-an atom id only when plain Python scoping reaches exactly one in-repo definition;
-otherwise they keep the hashed name and `unresolved` evidence. `gither refs`, REST
-`/v1/atoms/{id}/{query}` and MCP answer callers, callees, dependents and ancestry
-from that graph. Parser-derived
+from the innermost atom containing the call, and `CALLS` edges target an atom id
+only when plain Python scoping reaches exactly one in-repo definition; otherwise
+they keep the hashed name and `unresolved` evidence. Imports are `DEPENDS_ON`
+(atom → module) and `IMPORTS_FROM` (atom → symbol or submodule) edges from the
+innermost atom containing the import; relative imports and `__init__` re-exports
+resolve, and imports from outside the repository target content-addressed external
+nodes (`externals`), which the root covers through the edges that cite them.
+TypeScript, Go, Rust and Java module atoms get `DEPENDS_ON` edges through
+tree-sitter without any change to their identity. `gither refs`, REST
+`/v1/atoms/{id}/{query}` and MCP answer callers, callees, dependents, ancestry and
+dependencies from that graph. Parser-derived
 edges are `hard`; reviewed claims are `curated`; vector/LLM/clone candidates are
 `learned` and cannot silently become facts. The index root is a Merkle-style
 canonical hash over atom and edge identities. Source and graphs remain off-chain;

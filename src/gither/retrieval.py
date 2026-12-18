@@ -112,14 +112,27 @@ def verify_bundle(bundle: dict[str, Any], index: dict[str, Any]) -> bool:
 # addresses the answer itself (query, subject, depth, rows); ``index_root`` names
 # the graph it was computed from and is reported beside it, not hashed into it.
 
-GRAPH_QUERIES = ("callers", "callees", "dependents", "ancestry")
+GRAPH_QUERIES = ("callers", "callees", "dependents", "ancestry", "dependencies")
 DEFAULT_QUERY_DEPTH = 3
 MAX_QUERY_DEPTH = 8
+# ``IMPORTS`` is the module-to-module relation of indexes written before
+# ``DEPENDS_ON``/``IMPORTS_FROM``; queries still follow it so those indexes answer.
+IMPORT_RELATIONS = ("DEPENDS_ON", "IMPORTS_FROM", "IMPORTS")
+
+
+def _nodes(index: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Atoms and external nodes by id. An external node reads as an atom of kind ``external``."""
+    nodes = {atom["atom_id"]: atom for atom in index.get("atoms", [])}
+    for node in index.get("externals", []):
+        nodes.setdefault(node["node_id"], {"atom_id": node["node_id"], "repo": None, "path": None,
+                                           "kind": "external", "language": node.get("language"),
+                                           "symbol": node.get("name")})
+    return nodes
 
 
 def _atoms_or_refuse(index: dict[str, Any], atom_id: str) -> dict[str, dict[str, Any]]:
-    """Return the index's atoms by id, refusing (``KeyError``) an id that is not one of them."""
-    atoms = {atom["atom_id"]: atom for atom in index.get("atoms", [])}
+    """Return the index's atoms and external nodes by id, refusing (``KeyError``) an id that is neither."""
+    atoms = _nodes(index)
     if atom_id not in atoms:
         raise KeyError(atom_id)
     return atoms
@@ -140,7 +153,8 @@ def _row(atom: dict[str, Any], edge: dict[str, Any], distance: int) -> dict[str,
 
 def _ordered(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Sort rows by distance, then location, then id: a total, portable order."""
-    return sorted(rows, key=lambda row: (row["distance"], row["path"] or "", row["symbol"] or "", row["atom_id"]))
+    return sorted(rows, key=lambda row: (row["distance"], row["path"] or "", row["symbol"] or "", row["atom_id"],
+                                         row["relation"], row["edge_id"]))
 
 
 def _answer(index: dict[str, Any], query: str, atom_id: str, results: list[dict[str, Any]],
@@ -158,6 +172,20 @@ def _unresolved(edges: list[dict[str, Any]], names: dict[str, str]) -> list[dict
                                                "target": edge["target"], "edge_ids": []})
         row["edge_ids"].append(edge["edge_id"])
     return sorted(rows.values(), key=lambda row: (row["name"] or "", row["target"]))
+
+
+def _import_names(atoms: dict[str, dict[str, Any]], edges: list[dict[str, Any]]) -> dict[str, str]:
+    """Names of unresolved import targets: from the edge evidence, else (older indexes) the source's imports."""
+    names: dict[str, str] = {}
+    for edge in edges:
+        evidence = edge.get("evidence") or ()
+        if len(evidence) > 2:
+            names.setdefault(edge["target"], evidence[2])
+        elif edge["source"] in atoms:
+            source = atoms[edge["source"]]
+            names.update((canonical_hash({"repo": source.get("repo"), "external_module": name}), name)
+                         for name in source.get("imports", []))
+    return names
 
 
 def _edges(index: dict[str, Any], *relations: str) -> list[dict[str, Any]]:
@@ -215,38 +243,48 @@ def _steps(edges: list[dict[str, Any]], *, reverse: bool) -> dict[str, list[tupl
 def dependents(index: dict[str, Any], atom_id: str, *, depth: int = DEFAULT_QUERY_DEPTH) -> dict[str, Any]:
     """Everything that depends on ``atom_id``: transitive callers and importers, up to ``depth`` hops.
 
-    The walk follows resolved ``CALLS`` and ``IMPORTS`` edges backwards. Each
-    dependent appears once, at its shortest distance, cited by the edge that
-    first reached it.
+    The walk follows resolved ``CALLS``, ``DEPENDS_ON`` and ``IMPORTS_FROM``
+    edges backwards. Each dependent appears once, at its shortest distance,
+    cited by the edge that first reached it. ``atom_id`` may be an external
+    node: its dependents are the atoms that import that package.
     """
     atoms = _atoms_or_refuse(index, atom_id)
     _check_depth(depth)
-    steps = _steps(_edges(index, "CALLS", "IMPORTS"), reverse=True)
+    steps = _steps(_edges(index, "CALLS", *IMPORT_RELATIONS), reverse=True)
     rows = _walk(atoms, steps, [atom_id], depth, {atom_id})
     return _answer(index, "dependents", atom_id, _ordered(rows), depth=depth)
 
 
 def ancestry(index: dict[str, Any], atom_id: str, *, depth: int = DEFAULT_QUERY_DEPTH) -> dict[str, Any]:
-    """Where ``atom_id`` comes from: its ``DEFINES`` chain, then what its module imports.
+    """Where ``atom_id`` comes from: its ``DEFINES`` chain, then what that chain imports.
 
     First the full definition chain upwards (method -> class -> module), then
-    the in-repo modules that module imports, following ``IMPORTS`` forwards for
-    up to ``depth`` hops. ``unresolved`` lists the external modules imported
-    along the way.
+    what the atom and its chain import, following ``DEPENDS_ON`` and
+    ``IMPORTS_FROM`` forwards for up to ``depth`` hops. External packages are
+    rows of kind ``external``; ``unresolved`` lists the imports that reached
+    neither an atom nor an external node.
     """
     atoms = _atoms_or_refuse(index, atom_id)
     _check_depth(depth)
     seen = {atom_id}
     chain = _walk(atoms, _steps(_edges(index, "DEFINES"), reverse=True), [atom_id], MAX_QUERY_DEPTH, seen)
-    modules = [atom_id] + [row["atom_id"] for row in chain]
-    modules = [item for item in modules if atoms[item].get("kind") == "module"]
-    imports = _edges(index, "IMPORTS")
-    rows = chain + _walk(atoms, _steps(imports, reverse=False), modules, depth, seen, offset=len(chain))
-    visited = {item for item in modules} | {row["atom_id"] for row in rows if row["relation"] == "IMPORTS"}
-    names = {canonical_hash({"repo": atoms[item].get("repo"), "external_module": name}): name
-             for item in visited for name in atoms[item].get("imports", [])}
-    external = [edge for edge in imports if edge["source"] in visited and edge["target"] not in atoms]
-    return _answer(index, "ancestry", atom_id, _ordered(rows), depth=depth, unresolved=_unresolved(external, names))
+    start = [atom_id] + [row["atom_id"] for row in chain]
+    imports = _edges(index, *IMPORT_RELATIONS)
+    rows = chain + _walk(atoms, _steps(imports, reverse=False), start, depth, seen, offset=len(chain))
+    visited = set(start) | {row["atom_id"] for row in rows if row["relation"] in IMPORT_RELATIONS}
+    unresolved = [edge for edge in imports if edge["source"] in visited and edge["target"] not in atoms]
+    return _answer(index, "ancestry", atom_id, _ordered(rows), depth=depth,
+                   unresolved=_unresolved(unresolved, _import_names(atoms, unresolved)))
+
+
+def dependencies(index: dict[str, Any], atom_id: str) -> dict[str, Any]:
+    """What ``atom_id`` imports, one hop: in-repo modules and symbols, external packages, and the unresolved rest."""
+    atoms = _atoms_or_refuse(index, atom_id)
+    outgoing = [edge for edge in _edges(index, *IMPORT_RELATIONS) if edge["source"] == atom_id]
+    rows = [_row(atoms[edge["target"]], edge, 1) for edge in outgoing if edge["target"] in atoms]
+    unresolved = [edge for edge in outgoing if edge["target"] not in atoms]
+    return _answer(index, "dependencies", atom_id, _ordered(rows),
+                   unresolved=_unresolved(unresolved, _import_names(atoms, unresolved)))
 
 
 def graph_query(index: dict[str, Any], query: str, atom_id: str, *,
@@ -265,7 +303,30 @@ def graph_query(index: dict[str, Any], query: str, atom_id: str, *,
         return dependents(index, atom_id, depth=depth)
     if query == "ancestry":
         return ancestry(index, atom_id, depth=depth)
+    if query == "dependencies":
+        return dependencies(index, atom_id)
     raise ValueError(f"unknown graph query {query!r}; expected one of {', '.join(GRAPH_QUERIES)}")
+
+
+def import_resolution(index: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Per import relation: edges at an atom, at an external node, and unresolved.
+
+    ``rate`` is the in-repo resolution rate, ``resolved / (resolved + unresolved)``:
+    external packages are outside the repository by definition, so they count
+    in neither part.
+    """
+    atoms = {atom["atom_id"] for atom in index.get("atoms", [])}
+    externals = {node["node_id"] for node in index.get("externals", [])}
+    report: dict[str, dict[str, Any]] = {}
+    for relation in ("DEPENDS_ON", "IMPORTS_FROM"):
+        targets = [edge["target"] for edge in index.get("edges", []) if edge.get("relation") == relation]
+        resolved = sum(1 for target in targets if target in atoms)
+        external = sum(1 for target in targets if target in externals)
+        unresolved = len(targets) - resolved - external
+        report[relation] = {"edges": len(targets), "resolved": resolved, "external": external,
+                            "unresolved": unresolved,
+                            "rate": round(resolved / (resolved + unresolved), 3) if resolved + unresolved else 0.0}
+    return report
 
 
 def call_resolution(index: dict[str, Any]) -> dict[str, Any]:
