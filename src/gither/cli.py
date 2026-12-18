@@ -30,7 +30,7 @@ from .p2p import build_p2p_manifest, load_p2p_manifest, verify_p2p_manifest, wri
 from .review import build_review_pack, review_pack_markdown
 from .knowledge import index_repository, merge_indices, verify_index, write_index
 from .retrieval import (
-    DEFAULT_QUERY_DEPTH, GRAPH_QUERIES, MAX_QUERY_DEPTH, call_resolution, graph_query, load_index,
+    DEFAULT_QUERY_DEPTH, GRAPH_QUERIES, MAX_QUERY_DEPTH, call_resolution, graph_query, import_resolution, load_index,
     pattern_bundle, search,
 )
 from .runstate import checkpoint, load_state
@@ -144,9 +144,9 @@ def _add_workspace_commands(subparsers) -> None:
     query.add_argument("--limit", type=int, default=10)
     query.add_argument("--bundle", action="store_true", help="return one verifiable pattern bundle")
 
-    refs = subparsers.add_parser("refs", help="callers, callees, dependents or ancestry of one atom in a verified index")
+    refs = subparsers.add_parser("refs", help="callers, callees, dependents, ancestry or dependencies of one atom")
     refs.add_argument("graph_query", choices=GRAPH_QUERIES, help="which graph query to answer")
-    refs.add_argument("atom_id", help="atom id, e.g. from `gither query`")
+    refs.add_argument("atom_id", help="atom or external node id, e.g. from `gither query`")
     refs.add_argument("--index", default=".gither/index/code-graph.json")
     refs.add_argument("--depth", type=int, default=DEFAULT_QUERY_DEPTH,
                       help=f"hops for dependents/ancestry (1-{MAX_QUERY_DEPTH})")
@@ -408,13 +408,18 @@ def handle_index(args: argparse.Namespace) -> int:
         index = merge_indices(index, extra_index)
     output = write_index(index, Path(args.output) if args.output else repo / ".gither" / "index")
     summary = {"output": str(output), "root": index["root"], "atoms": len(index["atoms"]),
-               "edges": len(index["edges"]), "call_resolution": call_resolution(index), "errors": verify_index(index)}
+               "edges": len(index["edges"]), "externals": len(index.get("externals", [])),
+               "call_resolution": call_resolution(index), "import_resolution": import_resolution(index),
+               "errors": verify_index(index)}
     checkpoint("index", summary)
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
         print(f"indexed {summary['atoms']} atoms / {summary['edges']} edges")
         print("calls resolved to atoms: {resolved}/{calls} ({rate:.1%})".format(**summary["call_resolution"]))
+        for relation, counts in summary["import_resolution"].items():
+            print(f"{relation} resolved to atoms: " + "{resolved}/{in_repo} in-repo ({rate:.1%}), "
+                  "{external} to external nodes".format(in_repo=counts["resolved"] + counts["unresolved"], **counts))
         print(f"root: {summary['root']}")
         print(f"wrote {output}")
     return 1 if summary["errors"] else 0

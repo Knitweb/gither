@@ -20,9 +20,23 @@ Call rules, in lookup order:
 * ``alias.f()`` / ``Cls.m()`` / ``pkg.mod.f()``: the receiver resolves to an
   in-repo module or class and the attribute to one of its members.
 
-Imports resolve to the in-repo module atom they name, relative imports
-included. Module names come from package directories (``__init__.py``), so a
-``src/`` layout maps ``src/pkg/mod.py`` to ``pkg.mod``.
+Imports become typed references from the innermost atom containing the
+import statement (a function-local import belongs to the function):
+
+* ``DEPENDS_ON`` targets the module the statement reads from: ``import a.b``
+  depends on ``a.b`` and ``from a.b import c`` on ``a.b``, or only on the
+  submodule ``a.b.c`` when ``c`` is one.
+* ``IMPORTS_FROM`` targets each name a ``from`` import binds: the in-repo
+  symbol or submodule it resolves to, through re-exports in ``__init__``.
+  Aliases do not change the target. ``from m import *`` expands to a literal
+  ``__all__`` or, without one, to ``m``'s public top-level atom bindings.
+
+Each import has one of three outcomes. It resolves to an atom; or it is
+``external``, an absolute import whose top-level name is not in the repo,
+which becomes an external node; or it stays unresolved, an in-repo or
+relative name no unique atom answers to. Module names come from package
+directories (``__init__.py``), so a ``src/`` layout maps ``src/pkg/mod.py`` to
+``pkg.mod``; relative imports resolve against them.
 """
 from __future__ import annotations
 
@@ -55,17 +69,20 @@ class ParsedModule:
 
 @dataclass(frozen=True)
 class Reference:
-    """One CALLS or IMPORTS reference from an atom.
+    """One CALLS, DEPENDS_ON or IMPORTS_FROM reference from an atom.
 
-    ``name`` is the bare call name or imported module name, exactly as the
-    atom's ``calls``/``imports`` identity fields record it. ``target`` is an atom
-    id when the reference resolved deterministically, otherwise ``None``.
+    ``name`` is the bare call name, exactly as the atom's ``calls`` identity
+    field records it, or the imported module or ``module.name``. ``target`` is
+    an atom id when the reference resolved deterministically, otherwise
+    ``None``. ``external`` names the ecosystem (``"python"``, ``"go"``, ...) of an
+    unresolved import that lies outside the repository.
     """
 
     source: str
     relation: str
     name: str
     target: str | None = None
+    external: str | None = None
 
 
 @dataclass
@@ -101,7 +118,7 @@ class _Context:
 
 
 def resolve_references(modules: list[ParsedModule]) -> list[Reference]:
-    """Return every IMPORTS and CALLS reference of ``modules``, resolved where deterministic.
+    """Return every import and CALLS reference of ``modules``, resolved where deterministic.
 
     Each call is attributed to the innermost atom that contains it: a method's
     calls belong to the method, not to its class, and module-level calls to
@@ -115,8 +132,12 @@ def resolve_references(modules: list[ParsedModule]) -> list[Reference]:
     return references
 
 
-def _dotted_names(paths: list[str]) -> dict[str, tuple[str | None, bool]]:
-    """Map each path to its importable dotted name (``None`` if not unique) and package flag."""
+def _dotted_names(paths: list[str]) -> tuple[dict[str, tuple[str | None, bool]], set[str]]:
+    """Map each path to its importable dotted name (``None`` if not unique) and package flag.
+
+    Also returns every top-level name the repository defines, unique or not:
+    an absolute import under one of them is in-repo, never external.
+    """
     packages = {path.rpartition("/")[0] for path in paths if path.endswith("/__init__.py")}
     names: dict[str, tuple[str, bool]] = {}
     for path in paths:
@@ -130,8 +151,9 @@ def _dotted_names(paths: list[str]) -> dict[str, tuple[str | None, bool]]:
     counts: dict[str, int] = defaultdict(int)
     for dotted, _ in names.values():
         counts[dotted] += 1
+    top_level = {dotted.split(".")[0] for dotted, _ in names.values() if dotted}
     return {path: (dotted if dotted and counts[dotted] == 1 else None, is_package)
-            for path, (dotted, is_package) in names.items()}
+            for path, (dotted, is_package) in names.items()}, top_level
 
 
 def _scope_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
@@ -195,7 +217,7 @@ class _Resolver:
     """Repository-wide lookup tables and the resolution rules over them."""
 
     def __init__(self, modules: list[ParsedModule]) -> None:
-        names = _dotted_names([module.path for module in modules])
+        names, self.top_level = _dotted_names([module.path for module in modules])
         self.modules = {module.path: _Module(module, *names[module.path]) for module in modules}
         self.by_name = {item.dotted: path for path, item in self.modules.items() if item.dotted}
         self.atom_of = {id(node): atom_id for module in modules for _, node, atom_id in module.definitions}
@@ -348,20 +370,77 @@ class _Resolver:
         return self.modules[path].parsed.atom_id if path else None
 
     def imports(self, parsed: ParsedModule) -> Iterator[Reference]:
-        """Yield one IMPORTS reference per imported module, from the module atom."""
+        """Yield DEPENDS_ON and IMPORTS_FROM references, each from the innermost atom containing the import.
+
+        A module never depends on itself: ``from . import sub`` inside a
+        package's ``__init__`` depends on ``sub``, not on the package.
+        """
         module = self.modules[parsed.path]
-        for node in ast.walk(parsed.tree):
+        for node, source in _import_sites(parsed.tree, parsed.atom_id, self.atom_of):
             if isinstance(node, ast.Import):
-                for alias in node.names:
-                    yield Reference(parsed.atom_id, "IMPORTS", alias.name, self._module_atom(alias.name))
-            elif isinstance(node, ast.ImportFrom):
-                base = self._import_base(node, module)
-                if node.module or self._module_atom(base):
-                    yield Reference(parsed.atom_id, "IMPORTS", node.module or "", self._module_atom(base))
-                for alias in node.names:
-                    submodule = self._module_atom(f"{base}.{alias.name}") if base else None
-                    if submodule:
-                        yield Reference(parsed.atom_id, "IMPORTS", alias.name, submodule)
+                found = (self._depends_on(source, alias.name) for alias in node.names)
+            else:
+                found = self._import_from(source, node, module)
+            yield from (reference for reference in found if reference.target != reference.source)
+
+    def _depends_on(self, source: str, dotted: str, *, relative: bool = False) -> Reference:
+        """``source`` depends on the module ``dotted``: in-repo, external or unresolved."""
+        target = self._module_atom(dotted)
+        external = target is None and not relative and dotted.split(".")[0] not in self.top_level
+        return Reference(source, "DEPENDS_ON", dotted, target, "python" if external else None)
+
+    def _import_from(self, source: str, node: ast.ImportFrom, module: _Module) -> Iterator[Reference]:
+        """References of one ``from ... import`` statement (see the module docstring)."""
+        base = self._import_base(node, module)
+        path = self.by_name.get(base or "")
+        star = any(alias.name == "*" for alias in node.names)
+        if path is None:  # external, or an in-repo or relative module that is not (uniquely) there
+            name = base or "." * node.level + (node.module or "")
+            dependency = self._depends_on(source, name, relative=bool(node.level))
+            yield dependency
+            for alias in () if star else node.names:
+                yield Reference(source, "IMPORTS_FROM", _qualified(name, alias.name), None, dependency.external)
+            return
+        reads_base = star
+        for name in self._star_names(path) if star else [alias.name for alias in node.names]:
+            found = self._imported(path, name)
+            if found and found[0] == "module":  # a submodule: the statement depends on it, not on ``base``
+                yield Reference(source, "DEPENDS_ON", self.modules[found[1]].dotted or "",
+                                self.modules[found[1]].parsed.atom_id)
+                yield Reference(source, "IMPORTS_FROM", f"{base}.{name}", self.modules[found[1]].parsed.atom_id)
+            else:
+                reads_base = True
+                yield Reference(source, "IMPORTS_FROM", f"{base}.{name}", found[1] if found else None)
+        if reads_base:
+            yield Reference(source, "DEPENDS_ON", base or "", self.modules[path].parsed.atom_id)
+
+    def _imported(self, path: str, name: str) -> _Binding | None:
+        """What ``from <module at path> import name`` binds: an atom, a module, or ``None``.
+
+        A name the module leaves unbound, or binds only by importing itself
+        (``from . import sub`` in ``__init__``), is the submodule of that name.
+        """
+        found = self._lookup(path, name)
+        if found is not None:
+            return found
+        module = self.modules[path]
+        if module.bindings.get(name, set()) <= {("from", path, name)} and module.is_package and module.dotted:
+            submodule = self.by_name.get(f"{module.dotted}.{name}")
+            return ("module", submodule) if submodule else None
+        return None
+
+    def _star_names(self, path: str) -> list[str]:
+        """Names ``from <module at path> import *`` binds, sorted.
+
+        A literal ``__all__`` lists them. Without one, the public top-level
+        names that resolve to an atom or module. A computed ``__all__`` cannot be
+        read statically, so it yields none.
+        """
+        module = self.modules[path]
+        declared = _declared_all(module.parsed.tree)
+        if declared is not None:
+            return sorted(set(declared))
+        return sorted(name for name in module.bindings if not name.startswith("_") and self._lookup(path, name))
 
     def calls(self, parsed: ParsedModule) -> Iterator[Reference]:
         """Yield one CALLS reference per call site, from the innermost atom containing it.
@@ -398,6 +477,43 @@ def _constructed(node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, ast.
                 and target.id not in params and target.id not in others):
             found[target.id] = item.value.func
     return found
+
+
+def _qualified(module: str, name: str) -> str:
+    """``module.name``; a bare relative ``module`` such as ``..`` takes ``name`` without a dot."""
+    return f"{module}{name}" if module.endswith(".") else f"{module}.{name}"
+
+
+def _import_sites(tree: ast.Module, module_id: str,
+                  atom_of: dict[int, str]) -> Iterator[tuple[ast.Import | ast.ImportFrom, str]]:
+    """Yield every import statement with the innermost atom that contains it, in source order."""
+    stack: list[tuple[ast.AST, str]] = [(tree, module_id)]
+    while stack:
+        node, owner = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            yield node, owner
+            continue
+        inner = atom_of.get(id(node), owner)  # a definition with an atom owns what it contains
+        stack.extend((child, inner) for child in reversed(list(ast.iter_child_nodes(node))))
+
+
+def _declared_all(tree: ast.Module) -> tuple[str, ...] | None:
+    """The module's ``__all__``: its names if one literal list or tuple, ``()`` if computed, ``None`` if absent."""
+    declared: tuple[str, ...] | None = None
+    for node in _scope_statements(tree.body):
+        if isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = [node.target]
+        else:
+            targets = node.targets if isinstance(node, ast.Assign) else []
+        if not any(isinstance(target, ast.Name) and target.id == "__all__" for target in targets):
+            continue
+        value = getattr(node, "value", None)
+        literal = (isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(value, (ast.List, ast.Tuple))
+                   and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts))
+        if declared is not None or not literal:
+            return ()
+        declared = tuple(item.value for item in value.elts)
+    return declared
 
 
 def _instance_attrs(node: ast.ClassDef) -> set[str]:

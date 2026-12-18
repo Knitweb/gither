@@ -37,8 +37,8 @@ gither mcp --index "$GITHER_INDEX_PATH"
 ```
 
 It exposes `search_code`, `get_pattern_bundle` and `verify_pattern_bundle`, plus
-the graph queries `find_callers`, `find_callees`, `find_dependents` and
-`get_ancestry`. All of them read the same validated index used by the REST and
+the graph queries `find_callers`, `find_callees`, `find_dependents`,
+`get_ancestry` and `find_dependencies`. All of them read the same validated index used by the REST and
 web console; a graph query for an unknown atom id or an out-of-window depth
 returns a `refused` answer instead of a result.
 

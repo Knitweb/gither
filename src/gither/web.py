@@ -111,10 +111,10 @@ def _add_api_routes(app: FastAPI, index: _IndexLoader, auth: ChallengeAuth, jour
 
 
 def _add_graph_routes(app: FastAPI, index: _IndexLoader) -> None:
-    """Register the graph queries: find-references (callers/callees), dependents and ancestry."""
+    """Register the graph queries: find-references (callers/callees), dependents, ancestry and dependencies."""
 
     @app.get("/v1/atoms/{atom_id}/{query}")
-    def api_graph_query(atom_id: str, query: Literal["callers", "callees", "dependents", "ancestry"],
+    def api_graph_query(atom_id: str, query: Literal["callers", "callees", "dependents", "ancestry", "dependencies"],
                         depth: int = Query(default=DEFAULT_QUERY_DEPTH, ge=1, le=MAX_QUERY_DEPTH)) -> dict[str, Any]:
         """Answer one graph query for one atom; 404 for an unknown atom, 422 outside the depth window."""
         value = index()

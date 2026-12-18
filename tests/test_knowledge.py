@@ -20,7 +20,8 @@ def test_python_index_is_content_addressed_and_verifiable(tmp_path: Path):
     graph = write_index(index, tmp_path / "index")
     assert graph.exists()
     assert len(index["implementations"]) == 2
-    assert len(list((tmp_path / "index" / "objects").glob("*.json"))) == 4
+    assert [node["name"] for node in index["externals"]] == ["json"]
+    assert len(list((tmp_path / "index" / "objects").glob("*.json"))) == 5  # 2 atoms, 2 implementations, json
 
 
 def test_merge_indices_combines_two_repo_graphs_without_id_collisions(tmp_path: Path):

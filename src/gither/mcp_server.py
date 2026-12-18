@@ -59,12 +59,17 @@ def create_mcp(index_path: Path) -> FastMCP:
 
     @server.tool()
     def find_dependents(atom_id: str, depth: int = DEFAULT_QUERY_DEPTH) -> dict:
-        """Transitive callers and importers of this atom, up to ``depth`` hops."""
+        """Transitive callers and importers of this atom or external package, up to ``depth`` hops."""
         return _graph_answer(index_path, "dependents", atom_id, depth)
 
     @server.tool()
     def get_ancestry(atom_id: str, depth: int = DEFAULT_QUERY_DEPTH) -> dict:
-        """The atom's DEFINES chain (method, class, module), then the modules that module imports."""
+        """The atom's DEFINES chain (method, class, module), then what that chain imports (DEPENDS_ON, IMPORTS_FROM)."""
         return _graph_answer(index_path, "ancestry", atom_id, depth)
+
+    @server.tool()
+    def find_dependencies(atom_id: str) -> dict:
+        """What this atom imports: in-repo modules and symbols, external packages, and unresolved imports."""
+        return _graph_answer(index_path, "dependencies", atom_id)
 
     return server
