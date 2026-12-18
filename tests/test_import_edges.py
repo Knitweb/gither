@@ -7,7 +7,7 @@ import pytest
 from gither.knowledge import (
     canonical_hash, external_node, index_python_repository, index_repository, merge_indices, verify_index,
 )
-from gither.retrieval import ancestry, dependencies, dependents, import_resolution
+from gither.retrieval import ancestry, dependencies, dependents, import_resolution, pattern_bundle
 
 
 def _write(root: Path, files: dict[str, str]) -> Path:
@@ -123,6 +123,7 @@ def test_external_packages_are_shared_content_addressed_nodes(tmp_path: Path):
     assert sorted(row["path"] for row in dependents(merged, numpy["node_id"], depth=1)["results"]) == ["a.py", "b.py"]
     module = next(atom["atom_id"] for atom in first["atoms"] if atom["path"] == "a.py")
     assert {row["symbol"] for row in dependencies(first, module)["results"]} == {"numpy", "numpy.linalg"}
+    assert numpy in pattern_bundle(first, module)["externals"]  # a bundle carries the external nodes it cites
     assert import_resolution(first)["DEPENDS_ON"] == {"edges": 1, "resolved": 0, "external": 1, "unresolved": 0,
                                                       "rate": 0.0}
 
@@ -135,6 +136,9 @@ def test_external_nodes_are_verified(tmp_path: Path):
                for error in verify_index({**index, "externals": []}))
     padded = {**index, "externals": index["externals"] + [external_node("python", "unused")]}
     assert any(error.startswith("external node is not an edge target") for error in verify_index(padded))
+    shapeless = {key: value for key, value in index["externals"][0].items() if key != "language"}
+    shapeless["node_id"] = canonical_hash({key: value for key, value in shapeless.items() if key != "node_id"})
+    assert any(error.startswith("malformed external node") for error in verify_index({**index, "externals": [shapeless]}))
 
 
 def test_adding_an_import_leaves_edges_of_other_modules_unchanged(tmp_path: Path):
@@ -159,10 +163,18 @@ def test_pilot_language_imports_become_depends_on_edges(tmp_path: Path):
         "web/view.tsx": "import React from 'react';\nimport { x } from './util.js';\nimport './nested';\n"
                         "export const V = () => <div>{x}</div>;\n",
         "web/nested/index.ts": "const pkg = require('@scope/pkg/sub');\nexport * from '../missing';\n",
-        "java/com/ex/C.java": "package com.ex.sub;\n\nimport com.ex.*;\nimport com.ex.Gone;\n\nclass C {}\n",
+        "java/com/ex/C.java": "package com.ex.sub;\n\nimport com.ex.*;\nimport com.ex.Gone;\n"
+                              "import static org.junit.Assert.assertEquals;\n\nclass C {}\n",
+        # Nested declarations count: in an inline module (``super`` is the file's module) and in a function.
+        "rs/src/net/wire.rs": "mod inner {\n    use super::super::Client;\n}\n\n"
+                              "fn send() {\n    use std::io::Write;\n}\n",
+        # A library and a binary root: ``crate`` itself is ambiguous for shared submodules.
+        "two/Cargo.toml": '[package]\nname = "two"\n',
+        "two/src/lib.rs": "pub mod util;\n", "two/src/main.rs": "use crate::util::helper;\n",
+        "two/src/util.rs": "use crate::Thing;\npub fn helper() {}\n",
     })
     index = index_repository(repo, repo_name="stable")
-    if not all(index["parser_capabilities"][language] for language in ("typescript", "go", "rust", "java")):
+    if not all(index["parser_capabilities"][language] for language in ("typescript", "tsx", "go", "rust", "java")):
         pytest.skip("tree-sitter grammars unavailable")
     assert verify_index(index) == []
     edges = {(source, target) for source, target in _typed(index, "DEPENDS_ON") if not source.startswith("py/")}
@@ -174,9 +186,12 @@ def test_pilot_language_imports_become_depends_on_edges(tmp_path: Path):
         ("main.go:<module>", "external:fmt"), ("main.go:<module>", "lib/lib.go:<module>"),
         ("rs/src/lib.rs:<module>", "rs/src/net/mod.rs:<module>"), ("rs/src/lib.rs:<module>", "external:serde"),
         ("rs/src/net/mod.rs:<module>", "rs/src/lib.rs:<module>"),
+        ("rs/src/net/wire.rs:<module>", "rs/src/net/mod.rs:<module>"), ("rs/src/net/wire.rs:<module>", "external:std"),
+        ("two/src/lib.rs:<module>", "two/src/util.rs:<module>"), ("two/src/main.rs:<module>", "two/src/util.rs:<module>"),
+        ("two/src/util.rs:<module>", "?crate::Thing"),
         ("java/com/ex/A.java:<module>", "external:java.util.List"), ("java/com/ex/A.java:<module>", "java/com/ex/B.java:<module>"),
         ("java/com/ex/C.java:<module>", "java/com/ex/A.java:<module>"), ("java/com/ex/C.java:<module>", "java/com/ex/B.java:<module>"),
-        ("java/com/ex/C.java:<module>", "?com.ex.Gone"),
+        ("java/com/ex/C.java:<module>", "?com.ex.Gone"), ("java/com/ex/C.java:<module>", "external:org.junit.Assert"),
     }
     assert {node["language"] for node in index["externals"]} == {"python", "typescript", "go", "rust", "java"}
     assert all(edge["evidence"][0] == "tree-sitter" for edge in index["edges"]

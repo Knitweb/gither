@@ -109,7 +109,7 @@ def _join(directory: str, relative: str) -> str | None:
     joined = posixpath.normpath(posixpath.join(directory or ".", relative))
     if joined == ".":
         return ""
-    return None if joined.startswith("..") or joined.startswith("/") else joined
+    return None if joined == ".." or joined.startswith(("../", "/")) else joined
 
 
 _Found = tuple[str, list[str], str | None]  # (import as written, target atom ids, external ecosystem)
@@ -232,30 +232,42 @@ class _Resolver:
                 yield spec, [found], None
             elif any(name == package or name.startswith(package + ".") for package in self.java_packages if package):
                 yield spec, [], None
-            else:
-                yield name, [], "java"
+            else:  # a static member import names a member; the external node is its type
+                yield name.rpartition(".")[0] if static and not wildcard and "." in name else name, [], "java"
 
     # -- Rust -------------------------------------------------------------
 
     def _rust(self, module: SourceModule, tree: Any) -> Iterator[_Found]:
-        """``use`` paths, file modules (``mod x;``) and ``extern crate``."""
-        declared = {_text(node.child_by_field_name("name")) for node in tree.root_node.children
+        """``use`` paths, file modules (``mod x;``) and ``extern crate``, at any depth."""
+        yield from self._rust_scope(module, tree.root_node, self._rust_location(module.path), [])
+
+    def _rust_scope(self, module: SourceModule, scope: Any, location: tuple[str, list[str], str | None] | None,
+                    inline: list[str]) -> Iterator[_Found]:
+        """One module scope: its items, including those in function bodies and blocks; ``mod m { }`` nests."""
+        declared = {_text(node.child_by_field_name("name")) for node in scope.named_children
                     if node.type == "mod_item" and node.child_by_field_name("name") is not None}
-        location = self._rust_location(module.path)
-        for node in tree.root_node.children:
-            if node.type == "mod_item" and node.child_by_field_name("body") is None:
-                name = _text(node.child_by_field_name("name"))
-                target = self._rust_module_file(module.path, name)
-                yield f"mod {name}", [target] if target else [], None
-            elif node.type == "extern_crate_declaration" and node.child_by_field_name("name") is not None:
-                name = _text(node.child_by_field_name("name"))
-                if name != "self":
-                    yield name, [], "rust"
+        here = (location[0], location[1] + inline, location[2]) if location else None
+        stack = list(reversed(scope.named_children))
+        while stack:
+            node = stack.pop()
+            name_node = node.child_by_field_name("name")
+            if node.type == "mod_item" and name_node is not None:
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    yield from self._rust_scope(module, body, location, inline + [_text(name_node)])
+                    continue
+                target = self._rust_module_file(module.path, inline + [_text(name_node)])
+                yield f"mod {_text(name_node)}", [target] if target else [], None
+            elif node.type == "extern_crate_declaration" and name_node is not None:
+                if _text(name_node) != "self":
+                    yield _text(name_node), [], "rust"
             elif node.type == "use_declaration" and node.child_by_field_name("argument") is not None:
                 for segments in _use_paths(node.child_by_field_name("argument"), []):
-                    targets, external = self._rust_target(segments, location, declared)
+                    targets, external = self._rust_target(segments, here, declared)
                     # An external node is the crate: ``use`` paths name items, not modules.
                     yield (segments[0] if external else "::".join(segments)), targets, external
+            else:
+                stack.extend(reversed(node.named_children))
 
     def _rust_location(self, path: str) -> tuple[str, list[str], str | None] | None:
         """``(crate src directory, module path, crate root file)`` of a Rust file, if it is in a crate's ``src``."""
@@ -268,9 +280,11 @@ class _Resolver:
                 return None  # every binary is a crate of its own
             if parts[-1] == "mod" or parts in (["lib"], ["main"]):
                 parts = parts[:-1]
-            root = f"{source}/main.rs" if path == f"{source}/main.rs" or f"{source}/lib.rs" not in self.by_path \
-                else f"{source}/lib.rs"
-            return source, parts, root if root in self.by_path else None
+            roots = [root for root in (f"{source}/lib.rs", f"{source}/main.rs") if root in self.by_path]
+            if path in roots:
+                roots = [path]
+            # With both a library and a binary root, ``crate`` itself is ambiguous for their submodules.
+            return source, parts, roots[0] if len(roots) == 1 else None
         return None
 
     def _rust_file(self, source: str, parts: list[str], root: str | None) -> str | None:
@@ -280,13 +294,15 @@ class _Resolver:
         stem = "/".join([source, *parts])
         return self.by_path.get(f"{stem}.rs") or self.by_path.get(f"{stem}/mod.rs")
 
-    def _rust_module_file(self, path: str, name: str) -> str | None:
-        """The file ``mod name;`` declares, next to ``path`` (or in its own directory for ``a.rs``)."""
+    def _rust_module_file(self, path: str, names: list[str]) -> str | None:
+        """The file ``mod name;`` declares, next to ``path`` (or in its own directory for ``a.rs``).
+
+        ``names`` is the inline-module path down to the declaration, ending with its name.
+        """
         directory, filename = _directory(path), posixpath.basename(path)
         if filename not in {"mod.rs", "lib.rs", "main.rs"}:
-            directory = posixpath.join(directory, filename.removesuffix(".rs")) if directory else \
-                filename.removesuffix(".rs")
-        stem = posixpath.join(directory, name) if directory else name
+            directory = posixpath.join(directory, filename.removesuffix(".rs"))
+        stem = posixpath.normpath(posixpath.join(directory or ".", *names))
         return self.by_path.get(f"{stem}.rs") or self.by_path.get(f"{stem}/mod.rs")
 
     def _rust_target(self, segments: list[str], location: tuple[str, list[str], str | None] | None,

@@ -329,6 +329,22 @@ def index_python_repository(repo: Path, *, repo_name: str | None = None,
             "proof_obligations": [], "proof_receipts": []}
 
 
+def _parser_capabilities() -> dict[str, bool]:
+    """Probe each tree-sitter grammar on its own; ``tsx`` is the grammar ``.tsx`` files use."""
+    try:
+        # get_language exists in every pack release; 2.x removed get_parser.
+        from tree_sitter_language_pack import get_language
+    except Exception:  # missing pack
+        return {language: False for language in ("python", "typescript", "tsx", "go", "rust", "java")}
+    status: dict[str, bool] = {}
+    for language in ("python", "typescript", "tsx", "go", "rust", "java"):
+        try:
+            status[language] = bool(get_language(language))
+        except Exception:  # unknown grammar or failed grammar download
+            status[language] = False
+    return status
+
+
 _MODULE_SUFFIXES = {
     ".ts": "typescript", ".tsx": "typescript", ".go": "go", ".rs": "rust", ".java": "java",
 }
@@ -345,12 +361,7 @@ def index_repository(repo: Path, *, repo_name: str | None = None,
     definitions to the same occurrence schema; it must not rewrite identities.
     """
     index = index_python_repository(repo, repo_name=repo_name, license_name=license_name)
-    try:
-        # get_language exists in every pack release; 2.x removed get_parser.
-        from tree_sitter_language_pack import get_language
-        parser_status = {language: bool(get_language(language)) for language in ("python", "typescript", "go", "rust", "java")}
-    except Exception:  # capability probe: missing pack, unknown grammar or failed grammar download
-        parser_status = {language: False for language in ("python", "typescript", "go", "rust", "java")}
+    parser_status = _parser_capabilities()
     repo = repo.resolve()
     name = repo_name or repo.name
     atoms = list(index["atoms"])
@@ -459,7 +470,10 @@ def _verify_externals(index: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     external_ids: set[str] = set()
     for node in index.get("externals", []):
-        if node.get("node_id") != canonical_hash({key: value for key, value in node.items() if key != "node_id"}):
+        if (set(node) != {"node_id", "kind", "language", "name"} or node.get("kind") != "external"
+                or not all(isinstance(node.get(key), str) and node.get(key) for key in ("language", "name"))):
+            errors.append(f"malformed external node: {node.get('node_id')}")
+        elif node.get("node_id") != canonical_hash({key: value for key, value in node.items() if key != "node_id"}):
             errors.append(f"external node identity mismatch: {node.get('name')}")
         external_ids.add(node.get("node_id"))
     targets = {edge.get("target") for edge in index.get("edges", [])}

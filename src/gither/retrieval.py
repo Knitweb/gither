@@ -90,6 +90,10 @@ def pattern_bundle(index: dict[str, Any], atom_id: str, *, depth: int = 1) -> di
         "edges": sorted(edges, key=lambda edge: edge["edge_id"]),
         "verification": {"index_valid": not verify_index(index), "authority_policy": "hard-curated-learned-explicit"},
     }
+    cited = {edge.get("target") for edge in edges}
+    externals = [node for node in index.get("externals", []) if node["node_id"] in cited]
+    if externals:  # the external packages the bundle's edges reach; absent when none, as before
+        bundle["externals"] = sorted(externals, key=lambda node: node["node_id"])
     bundle["bundle_id"] = canonical_hash({key: value for key, value in bundle.items() if key != "bundle_id"})
     return bundle
 
